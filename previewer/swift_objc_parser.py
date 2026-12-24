@@ -1093,3 +1093,14 @@ def parse_source_to_ui_tree(path: str) -> Dict[str, Any]:
     if re.search(r'^\s*import\s+SwiftUI\b', code_no_str, re.MULTILINE) or re.search(r':\s*View\b', code_no_str) or "var body: some View" in code_no_str:
         return _parse_swiftui(src, path)
     return _parse_appkit(src, path)
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    ap = argparse.ArgumentParser(description="Parse Swift/ObjC/SwiftUI source to JSON UI tree")
+    ap.add_argument("source", help="Path to .swift or .m file")
+    ap.add_argument("--json", action="store_true", help="Print JSON UI tree to stdout")
+    args = ap.parse_args()
+    tree = parse_source_to_ui_tree(args.source)
+    print(json.dumps(tree, ensure_ascii=False))
