@@ -8,6 +8,7 @@ draggable QSplitter, selectable sidebar lists, segmented pills, and clickable bu
 
 import argparse
 import datetime
+import json
 import os
 import sys
 
@@ -19,6 +20,7 @@ from macos_chrome import (
     MacCalendar,
     MacChartView,
     MacColorPanel,
+    MacColorWell,
     MacDoubleStepper,
     MacLevelIndicator,
     MacLottieView,
@@ -39,8 +41,8 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
     if out_png and "QT_QPA_PLATFORM" not in os.environ:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    from PySide6.QtCore import QDateTime, QEvent, QObject, Qt, QTimer, QUrl
-    from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+    from PySide6.QtCore import QDateTime, QEvent, QObject, QPoint, Qt, QTimer, QUrl, SLOT, Slot
+    from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QShortcut
     from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
     from PySide6.QtWidgets import (
         QApplication,
@@ -66,6 +68,7 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
         QPushButton,
         QRadioButton,
         QScrollArea,
+        QSizePolicy,
         QSlider,
         QSpinBox,
         QSplitter,
@@ -308,7 +311,7 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
             self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
             self.setMouseTracking(True)
             self.setMinimumSize(360, 240)
-            self.resize(win_w, win_h + 24)
+            self.resize(win_w, win_h)
             self._drag_pos = None
             self._resize_edges = Qt.Edge(0)
             self._resize_start_geom = None
@@ -324,6 +327,11 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
             self._was_activated = False
             self._text_views = []
             self._net_mgr = QNetworkAccessManager(self)
+            self._shared_color_panel = None
+            self._active_color_well = None
+            self._color_views = {}
+            self._color_wells = {}
+            self._initial_color_vars = {k: str(v) for k, v in (root_node.get("state_vars") or {}).items() if isinstance(v, str) and str(v).startswith("#")}
 
             outer = QVBoxLayout(self)
             outer.setContentsMargins(8, 8, 8, 8)
@@ -331,6 +339,8 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
 
             shell = QFrame(self)
             shell.setObjectName("macRuntimeShell")
+            shell.setMouseTracking(True)
+            shell.setCursor(Qt.CursorShape.ArrowCursor)
             self._shell = shell
 
             def _shell_css(radius: int, dark: bool) -> str:
@@ -366,8 +376,8 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
                         }}
                         QPushButton:hover {{ background: rgba(255,255,255,0.18); border-color: #0a84ff; }}
                         QPushButton:disabled {{ opacity: 0.45; color: #7a808c; background: rgba(255,255,255,0.05); border-color: rgba(255,255,255,0.08); }}
-                        QPushButton#primaryBtn {{ background: #0a84ff; border: none; color: white; font-weight: 600; }}
-                        QPushButton#primaryBtn:hover {{ background: #409cff; }}
+                        QPushButton#primaryBtn {{ background-color: #0a84ff; border: 1px solid #0a84ff; color: white; font-weight: 600; }}
+                        QPushButton#primaryBtn:hover {{ background-color: #409cff; }}
                         QPushButton#destructiveBtn {{ background: #ff453a; border: none; color: white; font-weight: 600; }}
                         QPushButton#destructiveBtn:hover {{ background: #ff6961; }}
                         QPushButton#borderlessBtn {{ background: transparent; border: none; color: #0a84ff; font-weight: 500; padding: 5px 10px; }}
@@ -472,8 +482,8 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     }}
                     QPushButton:hover {{ background: #f0f0f5; border-color: #007aff; }}
                     QPushButton:disabled {{ color: #aeaeb2; background: rgba(0,0,0,0.04); border-color: rgba(0,0,0,0.08); }}
-                    QPushButton#primaryBtn {{ background: #007aff; border: none; color: white; font-weight: 600; }}
-                    QPushButton#primaryBtn:hover {{ background: #1a88ff; }}
+                    QPushButton#primaryBtn {{ background-color: #007aff; border: 1px solid #007aff; color: white; font-weight: 600; }}
+                    QPushButton#primaryBtn:hover {{ background-color: #1a88ff; }}
                     QPushButton#destructiveBtn {{ background: #ff3b30; border: none; color: white; font-weight: 600; }}
                     QPushButton#destructiveBtn:hover {{ background: #ff574d; }}
                     QPushButton#borderlessBtn {{ background: transparent; border: none; color: #007aff; font-weight: 500; padding: 5px 10px; }}
@@ -597,34 +607,86 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                 tlay.addWidget(right_pad)
             s_lay.addWidget(tbar)
 
-            # Optional macOS Menu Bar (NSMenu / CommandMenu)
+            # Optional macOS Menu Bar (NSMenu / CommandMenu -> GNOME Global Menu DBus, QMenuBar fallback)
+            self._menu_actions = {}
+            self._menu_gen = 0
+            self._dbus_listener = None
             if root_node.get("menus"):
-                mbar = QMenuBar(shell)
-                mbar.setObjectName("macMenuBar")
-                if self._dark:
-                    mbar.setStyleSheet(
-                        "QMenuBar { background: rgba(255,255,255,0.03); color: #e5e9f0; border-bottom: 1px solid rgba(255,255,255,0.08); padding: 2px 8px; font-size: 12px; }"
-                        "QMenuBar::item { padding: 3px 10px; border-radius: 5px; }"
-                        "QMenuBar::item:selected { background: #0a84ff; color: #ffffff; }"
-                        "QMenu { background: #2c2c2e; color: #f5f5f7; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 4px; }"
-                        "QMenu::item { padding: 5px 16px; border-radius: 5px; }"
-                        "QMenu::item:selected { background: #0a84ff; color: #ffffff; }"
-                    )
-                else:
-                    mbar.setStyleSheet(
-                        "QMenuBar { background: rgba(0,0,0,0.025); color: #1d1d1f; border-bottom: 1px solid rgba(0,0,0,0.08); padding: 2px 8px; font-size: 12px; }"
-                        "QMenuBar::item { padding: 3px 10px; border-radius: 5px; }"
-                        "QMenuBar::item:selected { background: #007aff; color: #ffffff; }"
-                        "QMenu { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.14); border-radius: 8px; padding: 4px; }"
-                        "QMenu::item { padding: 5px 16px; border-radius: 5px; }"
+                published = self._publish_global_menu_dbus()
+                if not published:
+                    mbar = QMenuBar(shell)
+                    mbar.setObjectName("macMenuBar")
+                    if self._dark:
+                        mbar.setStyleSheet(
+                            "QMenuBar { background: rgba(255,255,255,0.03); color: #e5e9f0; border-bottom: 1px solid rgba(255,255,255,0.08); padding: 2px 8px; font-size: 12px; }"
+                            "QMenuBar::item { padding: 3px 10px; border-radius: 5px; }"
+                            "QMenuBar::item:selected { background: #0a84ff; color: #ffffff; }"
+                            "QMenu { background: #2c2c2e; color: #f5f5f7; border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 4px; }"
+                            "QMenu::item { padding: 5px 16px; border-radius: 5px; }"
+                            "QMenu::item:selected { background: #0a84ff; color: #ffffff; }"
+                        )
+                    else:
+                        mbar.setStyleSheet(
+                            "QMenuBar { background: rgba(0,0,0,0.025); color: #1d1d1f; border-bottom: 1px solid rgba(0,0,0,0.08); padding: 2px 8px; font-size: 12px; }"
+                            "QMenuBar::item { padding: 3px 10px; border-radius: 5px; }"
+                            "QMenuBar::item:selected { background: #007aff; color: #ffffff; }"
+                            "QMenu { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.14); border-radius: 8px; padding: 4px; }"
+                            "QMenu::item { padding: 5px 16px; border-radius: 5px; }"
+                            "QMenu::item:selected { background: #007aff; color: #ffffff; }"
+                        )
+                    for mdef in root_node["menus"]:
+                        qm = mbar.addMenu(mdef.get("title", "Menu"))
+                        for raw_it in mdef.get("items", ["Action"]):
+                            it_lbl = raw_it.get("title", "Action") if isinstance(raw_it, dict) else str(raw_it)
+                            it_sc = raw_it.get("shortcut", "") if isinstance(raw_it, dict) else ""
+                            act = qm.addAction(it_lbl)
+                            if it_sc:
+                                act.setShortcut(QKeySequence(it_sc))
+                            act.triggered.connect(lambda _c=False, mt=mdef.get("title", "Menu"), il=it_lbl: emit_log(f"NSMenu [{mt} -> {il}] triggered"))
+                    s_lay.addWidget(mbar)
+
+                def _focus_top_menu():
+                    try:
+                        from PySide6.QtDBus import QDBus, QDBusConnection, QDBusInterface, QDBusMessage
+                        bus = QDBusConnection.sessionBus()
+                        if bus.isConnected() and bus.interface() and bus.interface().isServiceRegistered("org.macos.GlobalMenu"):
+                            iface = QDBusInterface("org.macos.GlobalMenu", "/org/macos/GlobalMenu", "org.macos.GlobalMenu", bus)
+                            if iface.isValid():
+                                reply = iface.call(QDBus.CallMode.Block, "FocusMenu", 0)
+                                if reply.type() != QDBusMessage.MessageType.ErrorMessage:
+                                    return
+                    except Exception:
+                        pass
+                    from PySide6.QtWidgets import QMenu
+                    top_menu = QMenu(self)
+                    top_menu.setStyleSheet(
+                        "QMenu { background: rgba(250,250,252,0.98); border: 1px solid rgba(0,0,0,0.16); border-radius: 9px; padding: 4px; }"
+                        "QMenu::item { padding: 5px 18px 5px 10px; border-radius: 6px; color: #1d1d1f; font-size: 12px; }"
                         "QMenu::item:selected { background: #007aff; color: #ffffff; }"
                     )
-                for mdef in root_node["menus"]:
-                    qm = mbar.addMenu(mdef.get("title", "Menu"))
-                    for it_lbl in mdef.get("items", ["Action"]):
-                        act = qm.addAction(it_lbl)
-                        act.triggered.connect(lambda _c=False, mt=mdef.get("title", "Menu"), il=it_lbl: emit_log(f"NSMenu [{mt} -> {il}] triggered"))
-                s_lay.addWidget(mbar)
+                    for mdef in root_node["menus"]:
+                        mt = mdef.get("title", "Menu")
+                        sub = top_menu.addMenu(mt)
+                        for raw_it in mdef.get("items", ["Action"]):
+                            it_lbl = raw_it.get("title", "Action") if isinstance(raw_it, dict) else str(raw_it)
+                            it_sc = raw_it.get("shortcut", "") if isinstance(raw_it, dict) else ""
+                            act = sub.addAction(it_lbl)
+                            if it_sc:
+                                act.setShortcut(QKeySequence(it_sc))
+                            act.triggered.connect(lambda _c=False, m_t=mt, i_l=it_lbl: (
+                                emit_log(f"NSMenu [{m_t} -> {i_l}] triggered"),
+                                QApplication.quit() if i_l.lower() in ("quit", "exit") else None,
+                            ))
+                    top_menu.popup(self.mapToGlobal(QPoint(16, 36)))
+                    if top_menu.actions():
+                        top_menu.setActiveAction(top_menu.actions()[0])
+                sc_f10 = QShortcut(QKeySequence("F10"), self)
+                sc_f10.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                sc_f10.activated.connect(_focus_top_menu)
+                sc_cf2 = QShortcut(QKeySequence("Ctrl+F2"), self)
+                sc_cf2.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                sc_cf2.activated.connect(_focus_top_menu)
+                self._menu_shortcuts = [sc_f10, sc_cf2]
 
             body_host = QWidget(shell)
             body_lay = QVBoxLayout(body_host)
@@ -874,13 +936,14 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     fr.setMaximumWidth(280)
                     fl = QVBoxLayout(fr)
                     fl.setContentsMargins(8, 10, 8, 10)
-                    has_header = any("TextField" in c.get("class", "") for c in kids)
-                    if not has_header:
-                        hdr = QLabel("WORKSPACE")
-                        self._sb_hdr = hdr
-                        fl.addWidget(hdr)
                     for k in kids:
-                        fl.addWidget(_build_widget(k), 1)
+                        kc = k.get("class", "")
+                        kw = _build_widget(k)
+                        if isinstance(kw, QLabel):
+                            kw.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                            kw.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {'#8e8e93' if self._dark else '#6e6e73'}; padding: 6px 10px 2px 10px;")
+                        stretch = 1 if ("Outline" in kc or "List" in kc or "Table" in kc) else 0
+                        fl.addWidget(kw, stretch)
                     return fr
 
                 if "SegmentedControl" in cls:
@@ -996,6 +1059,8 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     items = [s.strip() for s in (txt or "Option 1 | Option 2").split("|") if s.strip()]
                     cbx = MacPopUpButton(items=items, dark=self._dark, single_chevron=(cls == "NSComboBox"))
                     cbx.setObjectName("macPopupButton")
+                    if cls == "NSPopUpButton":
+                        cbx.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
                     cbx.currentTextChanged.connect(lambda v, c=cls: emit_log(f"{c} selected -> {v!r}"))
                     return cbx
 
@@ -1006,9 +1071,16 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
 
                 if "Button" in cls:
                     btn = QPushButton(txt or "Action")
+                    btn.setMinimumHeight(26)
+                    btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
                     bstyle = node.get("btn_style")
                     if bstyle == "primary" or (not bstyle and txt in ("Continue", "Inspect Binary", "New Comparison", "Export Wireframe", "Apply Settings", "Run Build")):
                         btn.setObjectName("primaryBtn")
+                        btn.setStyleSheet(
+                            "QPushButton { background-color: #0a84ff; border: 1px solid #0a84ff; border-radius: 7px; padding: 5px 15px; color: white; font-size: 12px; font-weight: 600; } QPushButton:hover { background-color: #409cff; }"
+                            if self._dark else
+                            "QPushButton { background-color: #007aff; border: 1px solid #007aff; border-radius: 7px; padding: 5px 15px; color: white; font-size: 12px; font-weight: 600; } QPushButton:hover { background-color: #1a88ff; }"
+                        )
                     elif bstyle == "destructive":
                         btn.setObjectName("destructiveBtn")
                     elif bstyle == "borderless":
@@ -1165,7 +1237,7 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     }
                     lbl = QLabel()
                     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    if node.get("is_sf_symbol"):
+                    if node.get("is_sf_symbol") and txt not in ("prism.fill", "sf:prism.fill"):
                         sym_char, sym_col = _sf_map.get(txt, ("❖", "#0a84ff"))
                         lbl.setText(sym_char)
                         lbl.setFixedSize(56, 56)
@@ -1390,6 +1462,19 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     rl.addWidget(dt)
                     return row
 
+                if cls == "ColorView":
+                    hx = node.get("color_hex") or "#007aff"
+                    bind_var = node.get("bind_var")
+                    if bind_var and bind_var in self._state_vars:
+                        hx = str(self._state_vars[bind_var])
+                    cw_v = QFrame()
+                    cw_v.setMinimumSize(64, 36)
+                    cw_v.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.MinimumExpanding)
+                    cw_v.setStyleSheet(f"background: {hx}; border-radius: 6px;")
+                    if bind_var:
+                        self._color_views.setdefault(bind_var, []).append(cw_v)
+                    return cw_v
+
                 if cls == "NSColorWell":
                     row = QWidget()
                     rl = QHBoxLayout(row)
@@ -1398,26 +1483,62 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                         lbl = QLabel(txt)
                         self._text_labels.append((lbl, 13, "400"))
                         rl.addWidget(lbl, 1)
-                    cbtn = QPushButton("  ")
-                    cbtn.setFixedSize(44, 24)
-                    current_col = [QColor("#0a84ff")]
-                    cbtn.setStyleSheet(f"background: {current_col[0].name()}; border: 2px solid rgba(255,255,255,0.85); outline: 1px solid rgba(0,0,0,0.25); border-radius: 6px;")
-                    def _pick_color():
-                        panel = MacColorPanel(current_col[0], title=txt or "Colors", dark=self._dark, parent=self)
-                        panel.colorSelected.connect(lambda col: (
-                            current_col.__setitem__(0, col),
-                            cbtn.setStyleSheet(f"background: {col.name()}; border: 2px solid rgba(255,255,255,0.85); outline: 1px solid rgba(0,0,0,0.25); border-radius: 6px;"),
-                        ))
-                        try:
-                            if panel.exec():
-                                col = panel.selected_color()
-                                current_col[0] = col
-                                cbtn.setStyleSheet(f"background: {col.name()}; border: 2px solid rgba(255,255,255,0.85); outline: 1px solid rgba(0,0,0,0.25); border-radius: 6px;")
-                                emit_log(f"NSColorWell [{txt or 'color'}] -> {col.name()}")
-                        finally:
-                            panel.deleteLater()
-                    cbtn.clicked.connect(_pick_color)
-                    rl.addWidget(cbtn)
+                    init_hex = node.get("color_hex") or "#007aff"
+                    bind_var = node.get("bind_var")
+                    if bind_var and bind_var in self._state_vars:
+                        init_hex = str(self._state_vars[bind_var])
+                    supports_op = bool(node.get("supports_opacity", True))
+                    well_style = node.get("well_style") or "expanded"
+                    initial_col = QColor(init_hex) if QColor(init_hex).isValid() else QColor("#007aff")
+
+                    def _apply_well_color(col: QColor, bvar=bind_var, label_txt=txt, sup_op=supports_op):
+                        out_hx = col.name(QColor.NameFormat.HexArgb) if (sup_op and col.alpha() < 255) else col.name(QColor.NameFormat.HexRgb)
+                        if bvar:
+                            self._state_vars[bvar] = out_hx
+                            for cv in self._color_views.get(bvar, []):
+                                cv.setStyleSheet(f"background: {out_hx}; border-radius: 6px;")
+                            _refresh_state_bindings()
+                        emit_log(f"NSColorWell [{label_txt or 'color'}] -> {out_hx}")
+
+                    def _open_shared_panel(well_ref: MacColorWell, sup_op=supports_op):
+                        self._active_color_well = well_ref
+                        if self._shared_color_panel is None:
+                            self._shared_color_panel = MacColorPanel(
+                                well_ref.current_color(),
+                                title="Colors",
+                                dark=self._dark,
+                                supports_opacity=sup_op,
+                                parent=self,
+                            )
+                            def _on_panel_color(c: QColor):
+                                if self._active_color_well is not None:
+                                    self._active_color_well.set_color(c, emit_signal=True)
+                            def _on_panel_act(panel_active: bool):
+                                if panel_active:
+                                    self._set_app_nap(False)
+                                    self._publish_global_menu_dbus()
+                                elif not self.isActiveWindow():
+                                    self._set_app_nap(True, deep=self.isMinimized())
+                                    self._shared_color_panel.sync_focus_appearance(False)
+                                    QTimer.singleShot(120, lambda: self._clear_global_menu_dbus() if QApplication.activeWindow() is None else None)
+                            self._shared_color_panel.colorSelected.connect(_on_panel_color)
+                            self._shared_color_panel.activationChanged.connect(_on_panel_act)
+                        self._shared_color_panel.configure(well_ref.current_color(), sup_op)
+                        self._shared_color_panel.move(well_ref.mapToGlobal(well_ref.rect().topRight()) + QPoint(10, -20))
+                        self._shared_color_panel.show()
+                        self._shared_color_panel.raise_()
+                        self._shared_color_panel.activateWindow()
+
+                    well = MacColorWell(
+                        initial_col,
+                        supports_opacity=supports_op,
+                        style_mode=well_style,
+                        on_open_panel=_open_shared_panel,
+                    )
+                    well.colorChanged.connect(_apply_well_color)
+                    if bind_var:
+                        self._color_wells[bind_var] = well
+                    rl.addWidget(well)
                     return row
 
                 if cls in ("NSGridView", "NSMatrix", "NSForm"):
@@ -1479,7 +1600,7 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                 lay.addStretch(1)
                 for k in kids:
                     w = _build_widget(k)
-                    if "Button" in k.get("class", "") or "SegmentedControl" in k.get("class", ""):
+                    if "Button" in k.get("class", "") or "SegmentedControl" in k.get("class", "") or "ImageView" in k.get("class", ""):
                         lay.addWidget(w, 0, Qt.AlignmentFlag.AlignCenter)
                     else:
                         lay.addWidget(w)
@@ -1672,13 +1793,124 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                 elif self.isActiveWindow():
                     self._set_app_nap(False)
             elif et == QEvent.Type.ActivationChange:
-                if self.isActiveWindow():
+                panel_active = bool(self._shared_color_panel is not None and self._shared_color_panel.isVisible() and self._shared_color_panel.isActiveWindow())
+                if self.isActiveWindow() or panel_active:
                     self._was_activated = True
                     if not self.isMinimized():
                         self._set_app_nap(False)
+                    if self._shared_color_panel is not None and self._shared_color_panel.isVisible():
+                        self._shared_color_panel.sync_focus_appearance(True)
+                    self._publish_global_menu_dbus()
                 elif self._was_activated or self.isMinimized():
                     self._set_app_nap(True, deep=self.isMinimized())
+                    if self._shared_color_panel is not None and self._shared_color_panel.isVisible():
+                        self._shared_color_panel.sync_focus_appearance(False)
+                    QTimer.singleShot(120, lambda: self._clear_global_menu_dbus() if QApplication.activeWindow() is None else None)
             super().changeEvent(event)
+
+        def _publish_global_menu_dbus(self) -> bool:
+            menus_def = root_node.get("menus")
+            if not menus_def:
+                return False
+            try:
+                from PySide6.QtDBus import QDBus, QDBusConnection, QDBusInterface
+                bus = QDBusConnection.sessionBus()
+                if not bus.isConnected() or not bus.interface() or not bus.interface().isServiceRegistered("org.macos.GlobalMenu"):
+                    return False
+                iface = QDBusInterface("org.macos.GlobalMenu", "/org/macos/GlobalMenu", "org.macos.GlobalMenu", bus)
+                if not iface.isValid():
+                    return False
+                if self._dbus_listener is None:
+                    win_ref = self
+                    class _PyGlobalMenuListener(QObject):
+                        @Slot(str)
+                        def onActionTriggered(self, action_id: str):
+                            parts = action_id.split(":")
+                            if len(parts) < 3 or parts[0] != str(os.getpid()):
+                                return
+                            if parts[1].startswith("g") and parts[1][1:] == str(win_ref._menu_gen):
+                                item_id = int(parts[2]) if parts[2].isdigit() else -1
+                                entry = win_ref._menu_actions.get(item_id)
+                                if entry:
+                                    mt, il = entry
+                                    win_ref._trigger_menu_action(mt, il)
+                    self._dbus_listener = _PyGlobalMenuListener(self)
+                    bus.connect("org.macos.GlobalMenu", "/org/macos/GlobalMenu", "org.macos.GlobalMenu", "ActionTriggered", self._dbus_listener, SLOT("onActionTriggered(QString)"))
+                if self._menu_gen == 0:
+                    self._menu_gen = 1
+                self._menu_actions.clear()
+                next_id = 1
+                serialized = []
+                register_shortcuts = not hasattr(self, "_registered_menu_shortcuts")
+                if register_shortcuts:
+                    self._registered_menu_shortcuts = []
+                for mdef in menus_def:
+                    mt = mdef.get("title", "Menu")
+                    sub_items = []
+                    for raw_it in mdef.get("items", ["Action"]):
+                        il = raw_it.get("title", "Action") if isinstance(raw_it, dict) else str(raw_it)
+                        sc = raw_it.get("shortcut", "") if isinstance(raw_it, dict) else ""
+                        aid = next_id
+                        next_id += 1
+                        self._menu_actions[aid] = (mt, il)
+                        item_obj = {"id": aid, "title": il, "enabled": True}
+                        if sc:
+                            item_obj["shortcut"] = sc
+                            if register_shortcuts:
+                                qs = QShortcut(QKeySequence(sc), self)
+                                qs.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                                qs.activated.connect(lambda mt_c=mt, il_c=il: self._trigger_menu_action(mt_c, il_c))
+                                self._registered_menu_shortcuts.append(qs)
+                        sub_items.append(item_obj)
+                    serialized.append({"title": mt, "enabled": True, "items": sub_items})
+                payload = {
+                    "pid": os.getpid(),
+                    "gen": self._menu_gen,
+                    "app": self.windowTitle() or "SwiftUI Window",
+                    "menus": serialized,
+                }
+                iface.call(QDBus.CallMode.NoBlock, "SetMenu", json.dumps(payload, separators=(",", ":")))
+                return True
+            except Exception:
+                return False
+
+        def _trigger_menu_action(self, mt: str, il: str) -> None:
+            emit_log(f"NSMenu [{mt} -> {il}] triggered")
+            low = il.lower()
+            if low in ("quit", "exit"):
+                self._clear_global_menu_dbus()
+                QApplication.quit()
+                return
+            if "reset" in low and getattr(self, "_color_wells", None):
+                defaults = getattr(self, "_initial_color_vars", {})
+                for bvar, w_ref in self._color_wells.items():
+                    if bvar in defaults:
+                        w_ref.set_color(QColor(defaults[bvar]), emit_signal=True)
+            elif "apple blue" in low and getattr(self, "_color_wells", None):
+                for bvar in ("expandedColor", "minimalColor", "compactColor"):
+                    if bvar in self._color_wells:
+                        self._color_wells[bvar].set_color(QColor("#007aff"), emit_signal=True)
+            elif "emerald green" in low and getattr(self, "_color_wells", None):
+                for bvar in ("expandedColor", "minimalColor", "opaqueColor"):
+                    if bvar in self._color_wells:
+                        self._color_wells[bvar].set_color(QColor("#34c759"), emit_signal=True)
+            elif "sunset orange" in low and getattr(self, "_color_wells", None):
+                if "expandedColor" in self._color_wells:
+                    self._color_wells["expandedColor"].set_color(QColor("#ff9500"), emit_signal=True)
+                if "customColor" in self._color_wells:
+                    self._color_wells["customColor"].set_color(QColor("#ccff9500"), emit_signal=True)
+
+        def _clear_global_menu_dbus(self) -> None:
+            try:
+                from PySide6.QtDBus import QDBus, QDBusConnection, QDBusInterface
+                bus = QDBusConnection.sessionBus()
+                if not bus.isConnected() or not bus.interface() or not bus.interface().isServiceRegistered("org.macos.GlobalMenu"):
+                    return
+                iface = QDBusInterface("org.macos.GlobalMenu", "/org/macos/GlobalMenu", "org.macos.GlobalMenu", bus)
+                if iface.isValid():
+                    iface.call(QDBus.CallMode.NoBlock, "ClearMenu", str(os.getpid()))
+            except Exception:
+                pass
 
         def _hit_edges(self, pos) -> Qt.Edge:
             if self.isMaximized():
@@ -1717,7 +1949,26 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
         def event(self, ev):
             if ev.type() == QEvent.Type.HoverMove and self._drag_pos is None and not self._resize_edges:
                 self._update_resize_cursor(self._hit_edges(ev.position()))
+            elif ev.type() == QEvent.Type.HoverLeave and self._drag_pos is None and not self._resize_edges:
+                self.unsetCursor()
+            elif ev.type() == QEvent.Type.KeyPress:
+                mods = ev.modifiers()
+                if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+                    key_txt = QKeySequence(ev.key()).toString().upper()
+                    for mdef in (root_node.get("menus") or []):
+                        mt = mdef.get("title", "Menu")
+                        for raw_it in mdef.get("items", []):
+                            if isinstance(raw_it, dict) and raw_it.get("shortcut"):
+                                sc = raw_it["shortcut"].split("+")[-1].upper()
+                                if sc == key_txt:
+                                    self._trigger_menu_action(mt, raw_it.get("title", "Action"))
+                                    return True
             return super().event(ev)
+
+        def leaveEvent(self, event):
+            if self._drag_pos is None and not self._resize_edges:
+                self.unsetCursor()
+            super().leaveEvent(event)
 
         def mouseDoubleClickEvent(self, event):
             if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 52 and not self._hit_edges(event.position()):
@@ -1768,6 +2019,7 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
 
         def closeEvent(self, event):
             emit_log("Window closing.")
+            self._clear_global_menu_dbus()
             if getattr(self, "_tray_icon", None) is not None:
                 self._tray_icon.hide()
                 self._tray_icon.deleteLater()
@@ -1784,6 +2036,9 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
         from PySide6.QtCore import QEvent
         win.show()
         app.processEvents()
+        sh = win.sizeHint()
+        win.resize(max(win.width(), sh.width() + 6), max(win.height(), sh.height() + 6))
+        app.processEvents()
         ok = win.grab().save(out_png)
         win.close()
         win.deleteLater()
@@ -1795,6 +2050,9 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
     if console_win is not None:
         console_win.show()
     win.show()
+    app.processEvents()
+    sh = win.sizeHint()
+    win.resize(max(win.width(), sh.width() + 6), max(win.height(), sh.height() + 6))
     win.raise_()
     win.activateWindow()
     return app.exec()

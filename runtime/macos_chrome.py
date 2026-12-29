@@ -1,7 +1,20 @@
 """Shared macOS 27 Golden Gate window chrome widgets (traffic lights with hover glyphs & Wayland drag)."""
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QTextCharFormat
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import (
+    QColor,
+    QConicalGradient,
+    QFont,
+    QGuiApplication,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+    QPixmap,
+    QTextCharFormat,
+)
 from PySide6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -10,10 +23,12 @@ from PySide6.QtWidgets import (
     QDialog,
     QDoubleSpinBox,
     QFrame,
+    QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -22,6 +37,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 
@@ -841,267 +857,898 @@ class MacSpinner(QWidget):
         p.end()
 
 
+def _format_mac_color_hex(c: QColor, supports_opacity: bool) -> str:
+    if not c.isValid():
+        return "#007aff"
+    if supports_opacity and c.alpha() < 255:
+        return c.name(QColor.NameFormat.HexArgb)
+    return c.name(QColor.NameFormat.HexRgb)
+
+
+def _draw_checkerboard(p: QPainter, r: QRectF, radius: float = 4.0) -> None:
+    sq = 5
+    w = max(1, int(round(r.width() + 0.49)))
+    h = max(1, int(round(r.height() + 0.49)))
+    tile = QImage(w * 2, h * 2, QImage.Format.Format_ARGB32_Premultiplied)
+    tile.setDevicePixelRatio(2.0)
+    tile.fill(Qt.GlobalColor.transparent)
+    tp = QPainter(tile)
+    tp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, r.width(), r.height()), radius, radius)
+    tp.fillPath(clip, QColor(255, 255, 255))
+    tp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    gray = QColor(212, 212, 216)
+    for y in range(0, h, sq):
+        for x in range(0, w, sq):
+            is_odd = ((x // sq + y // sq) % 2) == 1
+            tp.fillRect(QRectF(x, y, sq, sq), gray if is_odd else QColor(255, 255, 255))
+    tp.end()
+    p.drawImage(r, tile)
+
+
 class _ColorWheelWidget(QWidget):
-    """Interactive HSV Color Wheel for macOS NSColorPanel."""
+    """Interactive HiDPI premultiplied HSV Color Wheel for macOS NSColorPanel."""
 
     colorPicked = Signal(QColor)
 
     def __init__(self, initial: QColor, parent=None):
         super().__init__(parent)
-        self.setFixedSize(164, 164)
-        self._color = QColor(initial)
-        self._brightness = max(0.0, min(1.0, self._color.valueF() if self._color.isValid() else 1.0))
-        self._wheel_pm = None
+        self.setFixedSize(184, 184)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self._color = QColor(initial) if initial.isValid() else QColor("#007aff")
+        h, s, v, _a = self._color.getHsvF()
+        self._hue = 210.0 if h < 0 else h * 360.0
+        self._sat = s
+        self._val = v
+        self._dragging = False
+        self._wheel_img = None
 
-    def set_brightness(self, val: float) -> None:
-        self._brightness = max(0.0, min(1.0, val))
-        h, s, _v, _a = self._color.getHsvF()
-        if h < 0:
-            h = 0.0
-        self._color = QColor.fromHsvF(h, s, self._brightness)
-        self.update()
-        self.colorPicked.emit(self._color)
-
-    def set_color_silent(self, col: QColor) -> None:
-        if not col.isValid():
-            return
-        self._color = QColor(col)
-        self._brightness = max(0.0, min(1.0, col.valueF()))
+    def set_hsv(self, h: float, s: float, v: float) -> None:
+        self._hue = max(0.0, min(359.9, h))
+        self._sat = max(0.0, min(1.0, s))
+        self._val = max(0.0, min(1.0, v))
         self.update()
 
-    _SHARED_WHEEL_PM = None
-
-    def _build_wheel(self):
-        if _ColorWheelWidget._SHARED_WHEEL_PM is not None:
-            self._wheel_pm = _ColorWheelWidget._SHARED_WHEEL_PM
-            return
+    def _ensure_wheel_image(self):
         import math
-        from PySide6.QtGui import QImage, QPixmap
-        size = 164
-        img = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
-        img.fill(0)
-        cx = cy = size / 2.0
-        rad = size / 2.0 - 4.0
-        for y in range(size):
-            dy = y - cy
-            for x in range(size):
-                dx = x - cx
-                dist = math.hypot(dx, dy)
-                if dist <= rad:
-                    hue = (math.degrees(math.atan2(dy, dx)) + 360.0) % 360.0
-                    sat = min(1.0, dist / rad)
-                    c = QColor.fromHsvF(hue / 360.0, sat, 1.0)
-                    img.setPixelColor(x, y, c)
-        _ColorWheelWidget._SHARED_WHEEL_PM = QPixmap.fromImage(img)
-        self._wheel_pm = _ColorWheelWidget._SHARED_WHEEL_PM
+        dpr = max(2.0, float(self.devicePixelRatioF()) * 2.0)
+        sz = self.width() - 12
+        px = int(round(sz * dpr))
+        if self._wheel_img is not None and self._wheel_img.width() == px:
+            return
+        img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        rad = px * 0.5
+        aa = 1.8 * dpr
+        for y in range(px):
+            dy = rad - y
+            for x in range(px):
+                dx = x - rad
+                d = math.hypot(dx, dy)
+                if d <= rad:
+                    deg = math.degrees(math.atan2(dy, dx))
+                    if deg < 0:
+                        deg += 360.0
+                    s = max(0.0, min(1.0, d / rad))
+                    c = QColor.fromHsvF(deg / 360.0, s, 1.0)
+                    if d > rad - aa:
+                        a = int(max(0.0, min(1.0, (rad - d) / aa)) * 255.0)
+                        c.setAlpha(a)
+                    r_p = (c.red() * c.alpha() + 127) // 255
+                    g_p = (c.green() * c.alpha() + 127) // 255
+                    b_p = (c.blue() * c.alpha() + 127) // 255
+                    img.setPixel(x, y, (c.alpha() << 24) | (r_p << 16) | (g_p << 8) | b_p)
+                else:
+                    img.setPixel(x, y, 0)
+        self._wheel_img = img
 
     def _pick_at(self, pos):
         import math
-        cx = cy = self.width() / 2.0
-        rad = self.width() / 2.0 - 4.0
-        dx = pos.x() - cx
-        dy = pos.y() - cy
-        dist = math.hypot(dx, dy)
-        hue = (math.degrees(math.atan2(dy, dx)) + 360.0) % 360.0
-        sat = min(1.0, dist / rad)
-        self._color = QColor.fromHsvF(hue / 360.0, sat, self._brightness)
+        r = QRectF(6, 6, self.width() - 12, self.height() - 12)
+        rad = r.width() * 0.5
+        dx = pos.x() - r.center().x()
+        dy = r.center().y() - pos.y()
+        d = math.hypot(dx, dy)
+        s = max(0.0, min(1.0, d / rad))
+        deg = math.degrees(math.atan2(dy, dx))
+        if deg < 0:
+            deg += 360.0
+        self._hue = deg
+        self._sat = s
+        self._color = QColor.fromHsvF(deg / 360.0, s, self._val)
         self.update()
         self.colorPicked.emit(self._color)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
             self._pick_at(event.position())
+            event.accept()
 
     def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton:
+        if self._dragging:
             self._pick_at(event.position())
+            event.accept()
 
-    def paintEvent(self, event):
+    def mouseReleaseEvent(self, _event):
+        self._dragging = False
+
+    def paintEvent(self, _event):
         import math
-        if self._wheel_pm is None:
-            self._build_wheel()
+        self._ensure_wheel_image()
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.drawPixmap(0, 0, self._wheel_pm)
-        if self._brightness < 0.999:
-            rad = self.width() / 2.0 - 4.0
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True)
+        r = QRectF(6, 6, self.width() - 12, self.height() - 12)
+        p.drawImage(r, self._wheel_img)
+        if self._val < 0.999:
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, int((1.0 - self._brightness) * 255)))
-            p.drawEllipse(QPointF(self.width() / 2.0, self.height() / 2.0), rad, rad)
-        h, s, _v, _a = self._color.getHsvF()
-        if h < 0:
-            h = 0.0
-        rad = self.width() / 2.0 - 4.0
-        ang = h * 2.0 * math.pi
-        kx = self.width() / 2.0 + math.cos(ang) * (s * rad)
-        ky = self.height() / 2.0 + math.sin(ang) * (s * rad)
-        p.setPen(QPen(QColor("#ffffff"), 2.0))
-        p.setBrush(self._color)
-        p.drawEllipse(QPointF(kx, ky), 6.0, 6.0)
+            p.setBrush(QColor(0, 0, 0, int((1.0 - self._val) * 255)))
+            p.drawEllipse(r)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 18), 0.75))
+        p.drawEllipse(r.adjusted(0.25, 0.25, -0.25, -0.25))
+
+        rad_ang = self._hue * math.pi / 180.0
+        dist = self._sat * (r.width() * 0.5)
+        pt = QPointF(r.center().x() + dist * math.cos(rad_ang), r.center().y() - dist * math.sin(rad_ang))
+        p.setPen(QPen(QColor(0, 0, 0, 140), 2.5))
+        p.drawEllipse(pt, 5.5, 5.5)
+        p.setPen(QPen(Qt.GlobalColor.white, 1.8))
+        p.drawEllipse(pt, 5.5, 5.5)
         p.end()
 
 
+class _MacGradientSlider(QWidget):
+    valueChanged = Signal(int)
+
+    def __init__(self, min_val: int, max_val: int, parent=None):
+        super().__init__(parent)
+        self._min = min_val
+        self._max = max_val
+        self._val = max_val
+        self._dragging = False
+        self._checkerboard = False
+        self._rainbow = False
+        self._start_color = QColor(Qt.GlobalColor.black)
+        self._end_color = QColor(Qt.GlobalColor.white)
+        self.setFixedHeight(20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_range(self, min_val: int, max_val: int) -> None:
+        self._min = min_val
+        self._max = max_val
+        self.update()
+
+    def set_value(self, v: int) -> None:
+        self._val = max(self._min, min(self._max, v))
+        self.update()
+
+    def value(self) -> int:
+        return self._val
+
+    def set_gradient(self, start_c: QColor, end_c: QColor, checkerboard: bool = False) -> None:
+        self._start_color = QColor(start_c)
+        self._end_color = QColor(end_c)
+        self._checkerboard = checkerboard
+        self._rainbow = False
+        self.update()
+
+    def set_rainbow(self, enabled: bool) -> None:
+        self._rainbow = enabled
+        self._checkerboard = False
+        self.update()
+
+    def _update_from_x(self, x: float) -> None:
+        left = 7.0
+        w = max(1.0, float(self.width()) - 14.0)
+        ratio = max(0.0, min(1.0, (x - left) / w))
+        nv = self._min + int(round(ratio * (self._max - self._min)))
+        if nv != self._val:
+            self._val = nv
+            self.update()
+            self.valueChanged.emit(self._val)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._update_from_x(event.position().x())
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._update_from_x(event.position().x())
+            event.accept()
+
+    def mouseReleaseEvent(self, _event):
+        self._dragging = False
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        track = QRectF(7, (self.height() - 6.0) * 0.5, self.width() - 14, 6.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(track, 3.0, 3.0)
+
+        p.save()
+        p.setClipPath(clip)
+        if self._checkerboard:
+            sq = 4
+            p.fillRect(track, Qt.GlobalColor.white)
+            g = QColor(200, 200, 200)
+            y = int(track.top())
+            while y < int(track.bottom()):
+                x = int(track.left())
+                while x < int(track.right()):
+                    if (((x - int(track.left())) // sq + (y - int(track.top())) // sq) % 2) == 1:
+                        p.fillRect(QRectF(x, y, sq, sq), g)
+                    x += sq
+                y += sq
+        grad = QLinearGradient(track.left(), 0, track.right(), 0)
+        if self._rainbow:
+            for pos, hx in ((0.0, "#ff0000"), (0.17, "#ffff00"), (0.33, "#00ff00"),
+                            (0.50, "#00ffff"), (0.67, "#0000ff"), (0.83, "#ff00ff"), (1.0, "#ff0000")):
+                grad.setColorAt(pos, QColor(hx))
+        else:
+            grad.setColorAt(0.0, self._start_color)
+            grad.setColorAt(1.0, self._end_color)
+        p.fillRect(track, grad)
+        p.restore()
+
+        p.setPen(QPen(QColor(0, 0, 0, 42), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(clip)
+
+        ratio = (self._val - self._min) / float(self._max - self._min) if self._max > self._min else 0.0
+        kc = QPointF(track.left() + ratio * track.width(), track.center().y())
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 35))
+        p.drawEllipse(kc + QPointF(0, 1.0), 7.2, 7.2)
+        p.setBrush(Qt.GlobalColor.white)
+        p.setPen(QPen(QColor(0, 0, 0, 70), 1.0))
+        p.drawEllipse(kc, 6.8, 6.8)
+        p.end()
+
+
+class _MacPanelPopUpButton(QWidget):
+    currentIndexChanged = Signal(int)
+
+    def __init__(self, items: list[str], parent=None):
+        super().__init__(parent)
+        self._items = items
+        self._idx = 0
+        self._pressed = False
+        self.setFixedHeight(26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -1.5)
+        pill = QPainterPath()
+        pill.addRoundedRect(r, 6.0, 6.0)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 18))
+        p.drawRoundedRect(r.translated(0, 1.0), 6.0, 6.0)
+
+        p.setBrush(QColor("#ececef") if self._pressed else QColor("#ffffff"))
+        p.setPen(QPen(QColor(0, 0, 0, 42), 1.0))
+        p.drawPath(pill)
+
+        badge = QRectF(r.right() - 21.0, r.top() + 3.0, 18.0, r.height() - 6.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#007aff"))
+        p.drawRoundedRect(badge, 4.5, 4.5)
+
+        c = badge.center()
+        p.setPen(QPen(Qt.GlobalColor.white, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        up = QPainterPath()
+        up.moveTo(c.x() - 3.0, c.y() - 1.5)
+        up.lineTo(c.x(), c.y() - 4.3)
+        up.lineTo(c.x() + 3.0, c.y() - 1.5)
+        p.drawPath(up)
+        dn = QPainterPath()
+        dn.moveTo(c.x() - 3.0, c.y() + 1.5)
+        dn.lineTo(c.x(), c.y() + 4.3)
+        dn.lineTo(c.x() + 3.0, c.y() + 1.5)
+        p.drawPath(dn)
+
+        text_r = QRectF(r.left() + 10.0, r.top(), r.width() - 36.0, r.height())
+        p.setPen(QColor("#1d1d1f"))
+        f = self.font()
+        f.setPointSize(11)
+        f.setWeight(QFont.Weight.Medium)
+        p.setFont(f)
+        lbl = self._items[self._idx] if 0 <= self._idx < len(self._items) else ""
+        p.drawText(text_r, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+            self._open_popup()
+            self._pressed = False
+            self.update()
+            event.accept()
+
+    def _open_popup(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: rgba(250,250,252,0.98); border: 1px solid rgba(0,0,0,0.16); border-radius: 9px; padding: 4px; }"
+            "QMenu::item { padding: 5px 18px 5px 10px; border-radius: 6px; color: #1d1d1f; font-size: 12px; }"
+            "QMenu::item:selected { background: #007aff; color: #ffffff; }"
+        )
+        for i, item in enumerate(self._items):
+            t = ("✓  " if i == self._idx else "    ") + item
+            act = menu.addAction(t)
+            act.triggered.connect(lambda _c=False, idx=i: self._select(idx))
+        menu.setMinimumWidth(self.width())
+        menu.exec(self.mapToGlobal(QPoint(0, self.height() + 2)))
+
+    def _select(self, idx: int):
+        if self._idx != idx:
+            self._idx = idx
+            self.update()
+            self.currentIndexChanged.emit(idx)
+
+
 class MacColorPanel(QDialog):
-    """macOS NSColorPanel-inspired picker with Wheel, RGB Sliders, and System Swatches."""
+    """Golden Gate NSColorPanel-faithful floating utility picker."""
 
     colorSelected = Signal(QColor)
+    activationChanged = Signal(bool)
 
-    _SWATCHES = [
-        ("Blue", "#007aff"), ("Purple", "#af52de"), ("Pink", "#ff2d55"), ("Red", "#ff3b30"),
-        ("Orange", "#ff9500"), ("Yellow", "#ffcc00"), ("Green", "#34c759"), ("Teal", "#5ac8fa"),
-        ("Indigo", "#5856d6"), ("Graphite", "#8e8e93"), ("White", "#ffffff"), ("Black", "#1d1d1f"),
-    ]
-
-    def __init__(self, initial: QColor, title: str = "Colors", dark: bool = False, parent=None):
+    def __init__(self, initial: QColor, title: str = "Colors", dark: bool = False, supports_opacity: bool = True, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title or "Colors")
-        self.setFixedSize(296, 366)
-        self._color = QColor(initial)
-        self._updating = False
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(284, 412)
 
-        bg = "#28282b" if dark else "#f2f2f7"
-        fg = "#f5f5f7" if dark else "#1d1d1f"
-        card = "#1c1c1e" if dark else "#ffffff"
-        self.setStyleSheet(
-            f"QDialog {{ background: {bg}; color: {fg}; }}"
-            f"QLabel {{ color: {fg}; font-size: 12px; }}"
-            f"QTabWidget::tab-bar {{ alignment: center; }}"
-            f"QTabWidget::pane {{ border: 1px solid rgba(128,128,128,0.22); border-radius: 8px; background: {card}; padding: 8px; }}"
-            f"QTabBar::tab {{ background: transparent; color: #8e8e93; padding: 4px 12px; border-radius: 6px; font-size: 11px; }}"
-            f"QTabBar::tab:selected {{ background: {card}; color: {fg}; font-weight: 600; }}"
-            f"QLineEdit {{ background: {card}; color: {fg}; border: 1px solid rgba(128,128,128,0.3); border-radius: 6px; padding: 3px 6px; }}"
-            f"QSlider::groove:horizontal {{ background: rgba(128,128,128,0.28); height: 4px; border-radius: 2px; }}"
-            f"QSlider::sub-page:horizontal {{ background: #007aff; height: 4px; border-radius: 2px; }}"
-            f"QSlider::handle:horizontal {{ background: #ffffff; border: 1px solid rgba(0,0,0,0.24); width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}"
+        self._color = QColor(initial) if initial.isValid() else QColor("#007aff")
+        self._supports_opacity = supports_opacity
+        self._syncing = False
+        self._slider_space = 0
+        self._next_fav_idx = 0
+        self._sampling_screen = False
+        self._last_app_active = True
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        card = QFrame(self)
+        card.setObjectName("macColorPanelCard")
+        card.setStyleSheet(
+            "#macColorPanelCard { background: #f2f2f4; border: 1px solid rgba(0,0,0,0.18); border-radius: 12px; }"
+            "QLabel { color: #1d1d1f; font-size: 12px; }"
+            "QLineEdit { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.16); border-radius: 6px; padding: 3px 8px; font-family: monospace; font-size: 12px; }"
+            "QLineEdit:focus { border: 1.5px solid #007aff; }"
         )
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 80))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 8, 12, 12)
+        lay.setSpacing(8)
 
-        top = QHBoxLayout()
-        self._preview = QFrame()
-        self._preview.setFixedSize(48, 28)
-        self._hex_edit = QLineEdit(self._color.name())
-        self._hex_edit.editingFinished.connect(self._on_hex)
-        top.addWidget(self._preview)
-        top.addWidget(self._hex_edit, 1)
-        root.addLayout(top)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        self._close_dot = TrafficLightButton("#FF5F57", "#E0443E", "x", "#4D0000", "Close", card)
+        self._close_dot.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self._close_dot.setMouseTracking(True)
+        self._close_dot.installEventFilter(self)
+        self._close_dot.clicked.connect(self.hide)
+        self._title_lbl = QLabel(title or "Colors", card)
+        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title_lbl.setStyleSheet("font-weight: 600; font-size: 12px; color: #1d1d1f;")
+        title_row.addWidget(self._close_dot)
+        title_row.addStretch(1)
+        title_row.addWidget(self._title_lbl)
+        title_row.addStretch(1)
+        title_row.addSpacing(12)
+        lay.addLayout(title_row)
 
-        tabs = QTabWidget()
-        # Tab 1: Wheel + Vertical Brightness slider on the right (macOS NSColorPanel layout)
-        w_tab = QWidget()
-        wl = QHBoxLayout(w_tab)
-        wl.setSpacing(12)
-        wl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._wheel = _ColorWheelWidget(self._color)
-        self._wheel.colorPicked.connect(self._set_color)
-        wl.addWidget(self._wheel)
-        self._bright_slider = QSlider(Qt.Orientation.Vertical)
-        self._bright_slider.setRange(0, 100)
-        self._bright_slider.setValue(int(round(self._color.valueF() * 100)))
-        self._bright_slider.setFixedHeight(156)
-        self._bright_slider.setStyleSheet(
-            "QSlider::groove:vertical { width: 10px; border-radius: 5px; background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #ffffff, stop:1 #111111); border: 1px solid rgba(128,128,128,0.35); }"
-            "QSlider::handle:vertical { background: #ffffff; border: 1px solid rgba(0,0,0,0.35); height: 12px; width: 16px; margin: 0 -4px; border-radius: 6px; }"
-        )
-        self._bright_slider.valueChanged.connect(lambda v: self._wheel.set_brightness(v / 100.0))
-        wl.addWidget(self._bright_slider)
-        tabs.addTab(w_tab, "Wheel")
+        mode_seg = QHBoxLayout()
+        mode_seg.setSpacing(4)
+        self._mode_btns = []
+        for i, name in enumerate(("Wheel", "Sliders", "Palettes")):
+            b = QPushButton(name, card)
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton { background: transparent; color: #3c3c43; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 500; }"
+                "QPushButton:checked { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.12); }"
+            )
+            b.clicked.connect(lambda _c=False, idx=i: self._set_mode(idx))
+            self._mode_btns.append(b)
+            mode_seg.addWidget(b)
+        lay.addLayout(mode_seg)
 
-        # Tab 2: RGB Sliders
-        s_tab = QWidget()
-        sl = QVBoxLayout(s_tab)
-        self._rgb_sliders = {}
-        for comp in ("R", "G", "B"):
+        pages = QWidget(card)
+        page_host = QVBoxLayout(pages)
+        page_host.setContentsMargins(0, 0, 0, 0)
+
+        self._page_wheel = QWidget(pages)
+        pw_lay = QVBoxLayout(self._page_wheel)
+        pw_lay.setContentsMargins(0, 0, 0, 0)
+        pw_lay.setSpacing(6)
+        self._wheel = _ColorWheelWidget(self._color, self._page_wheel)
+        pw_lay.addWidget(self._wheel, 0, Qt.AlignmentFlag.AlignHCenter)
+        val_row = QHBoxLayout()
+        val_row.addWidget(QLabel("Brightness", self._page_wheel))
+        self._val_slider = _MacGradientSlider(0, 100, self._page_wheel)
+        val_row.addWidget(self._val_slider, 1)
+        pw_lay.addLayout(val_row)
+        page_host.addWidget(self._page_wheel)
+
+        self._page_sliders = QWidget(pages)
+        ps_lay = QVBoxLayout(self._page_sliders)
+        ps_lay.setContentsMargins(0, 4, 0, 4)
+        ps_lay.setSpacing(8)
+        self._space_btn = _MacPanelPopUpButton(["RGB Sliders", "HSB Sliders", "Grayscale"], self._page_sliders)
+        ps_lay.addWidget(self._space_btn)
+
+        self._c_lbls, self._c_sliders, self._c_vals = [], [], []
+        for cname in ("Red", "Green", "Blue"):
             row = QHBoxLayout()
-            row.addWidget(QLabel(comp))
-            qs = QSlider(Qt.Orientation.Horizontal)
-            qs.setRange(0, 255)
-            qs.valueChanged.connect(self._on_rgb)
-            self._rgb_sliders[comp] = qs
-            row.addWidget(qs, 1)
-            sl.addLayout(row)
-        sl.addStretch(1)
-        tabs.addTab(s_tab, "Sliders")
+            nl = QLabel(cname, self._page_sliders)
+            nl.setFixedWidth(56)
+            sl = _MacGradientSlider(0, 255, self._page_sliders)
+            vl = QLabel("255", self._page_sliders)
+            vl.setFixedWidth(36)
+            vl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            vl.setStyleSheet("background: #ffffff; border: 1px solid rgba(0,0,0,0.14); border-radius: 5px; padding: 2px 4px; font-size: 11px;")
+            row.addWidget(nl)
+            row.addWidget(sl, 1)
+            row.addWidget(vl)
+            ps_lay.addLayout(row)
+            self._c_lbls.append(nl)
+            self._c_sliders.append(sl)
+            self._c_vals.append(vl)
 
-        # Tab 3: macOS Swatches / Crayons
-        p_tab = QWidget()
-        pl = QGridLayout(p_tab)
-        pl.setSpacing(8)
-        for idx, (cname, hx) in enumerate(self._SWATCHES):
-            btn = QPushButton()
-            btn.setToolTip(cname)
-            btn.setFixedSize(42, 28)
-            btn.setStyleSheet(f"background: {hx}; border: 1px solid rgba(128,128,128,0.4); border-radius: 6px;")
-            btn.clicked.connect(lambda _c=False, h=hx: self._set_color(QColor(h)))
-            pl.addWidget(btn, idx // 4, idx % 4)
-        tabs.addTab(p_tab, "Palettes")
+        hex_row = QHBoxLayout()
+        hex_row.addWidget(QLabel("Hex Color #", self._page_sliders))
+        self._hex_edit = QLineEdit(self._page_sliders)
+        self._hex_edit.setPlaceholderText("007aff")
+        hex_row.addWidget(self._hex_edit, 1)
+        ps_lay.addLayout(hex_row)
+        ps_lay.addStretch(1)
+        self._page_sliders.hide()
+        page_host.addWidget(self._page_sliders)
 
-        root.addWidget(tabs, 1)
+        self._page_palettes = QWidget(pages)
+        pp_grid = QGridLayout(self._page_palettes)
+        pp_grid.setContentsMargins(4, 8, 4, 8)
+        pp_grid.setSpacing(6)
+        crayons = [
+            "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#007aff",
+            "#5856d6", "#af52de", "#ff2d55", "#a2845e", "#8e8e93", "#1d1d1f",
+            "#ff6961", "#ffb340", "#ffd426", "#30d158", "#66d4cf", "#409cff",
+            "#7d7aff", "#da8fff", "#ff6482", "#c7a987", "#d1d1d6", "#ffffff",
+        ]
+        for i, hx in enumerate(crayons):
+            b = QPushButton(self._page_palettes)
+            b.setFixedSize(33, 26)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"background: {hx}; border: 1px solid rgba(0,0,0,0.2); border-radius: 6px;")
+            b.clicked.connect(lambda _c=False, col_hx=hx: self._pick_palette(col_hx))
+            pp_grid.addWidget(b, i // 6, i % 6)
+        self._page_palettes.hide()
+        page_host.addWidget(self._page_palettes)
+        lay.addWidget(pages, 1)
 
-        # Quick macOS favorites swatch strip + Done button
-        fav_row = QHBoxLayout()
-        fav_row.setSpacing(5)
-        for hx in ("#007aff", "#af52de", "#ff2d55", "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#8e8e93", "#ffffff", "#1d1d1f"):
-            fb = QPushButton()
-            fb.setToolTip(hx)
-            fb.setFixedSize(16, 16)
-            fb.setStyleSheet(f"background: {hx}; border: 1px solid rgba(128,128,128,0.4); border-radius: 4px;")
-            fb.clicked.connect(lambda _c=False, h=hx: self._set_color(QColor(h)))
-            fav_row.addWidget(fb)
-        fav_row.addStretch(1)
-        ok = QPushButton("Done")
-        ok.setStyleSheet("background: #007aff; color: #ffffff; border: none; border-radius: 7px; padding: 4px 12px; font-weight: 600;")
-        ok.clicked.connect(self.accept)
-        fav_row.addWidget(ok)
-        root.addLayout(fav_row)
+        self._opacity_row = QWidget(card)
+        op_lay = QHBoxLayout(self._opacity_row)
+        op_lay.setContentsMargins(0, 0, 0, 0)
+        op_lay.addWidget(QLabel("Opacity", self._opacity_row))
+        self._opacity_slider = _MacGradientSlider(0, 255, self._opacity_row)
+        self._opacity_lbl = QLabel("100%", self._opacity_row)
+        self._opacity_lbl.setFixedWidth(40)
+        self._opacity_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._opacity_lbl.setStyleSheet("background: #ffffff; border: 1px solid rgba(0,0,0,0.14); border-radius: 5px; padding: 2px 4px; font-size: 11px;")
+        op_lay.addWidget(self._opacity_slider, 1)
+        op_lay.addWidget(self._opacity_lbl)
+        lay.addWidget(self._opacity_row)
 
-        self._sync_ui()
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(5)
+        self._preview_chip = QLabel(card)
+        self._preview_chip.setFixedSize(34, 24)
+        bottom_row.addWidget(self._preview_chip)
 
-    def _sync_ui(self):
-        from PySide6.QtCore import QSignalBlocker
-        self._updating = True
-        self._preview.setStyleSheet(
-            f"background: {self._color.name()}; border: 2px solid #ffffff; outline: 1px solid rgba(0,0,0,0.28); border-radius: 6px;"
-        )
-        self._hex_edit.setText(self._color.name())
-        self._rgb_sliders["R"].setValue(self._color.red())
-        self._rgb_sliders["G"].setValue(self._color.green())
-        self._rgb_sliders["B"].setValue(self._color.blue())
-        self._wheel.set_color_silent(self._color)
-        h, s, _v, _a = self._color.getHsvF()
-        pure_col = QColor.fromHsvF(0.0 if h < 0 else h, s, 1.0)
-        self._bright_slider.setStyleSheet(
-            f"QSlider::groove:vertical {{ width: 10px; border-radius: 5px; background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {pure_col.name()}, stop:1 #111111); border: 1px solid rgba(128,128,128,0.35); }}"
-            "QSlider::handle:vertical { background: #ffffff; border: 1px solid rgba(0,0,0,0.35); height: 12px; width: 16px; margin: 0 -4px; border-radius: 6px; }"
-        )
-        with QSignalBlocker(self._bright_slider):
-            self._bright_slider.setValue(int(round(self._color.valueF() * 100)))
-        self._updating = False
+        eye_btn = QPushButton("⌖", card)
+        eye_btn.setFixedSize(22, 22)
+        eye_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        eye_btn.setToolTip("Sample color from screen (Eyedropper)")
+        eye_btn.setStyleSheet("QPushButton { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.18); border-radius: 5px; font-size: 13px; }")
+        eye_btn.clicked.connect(self._start_eyedropper)
+        bottom_row.addWidget(eye_btn)
 
-    def _set_color(self, col: QColor):
-        if col.isValid():
-            self._color = QColor(col)
-            self._sync_ui()
-            self.colorSelected.emit(self._color)
+        add_fav = QPushButton("+", card)
+        add_fav.setFixedSize(22, 22)
+        add_fav.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_fav.setToolTip("Save current color to Favorites")
+        add_fav.setStyleSheet("QPushButton { background: #ffffff; color: #1d1d1f; border: 1px solid rgba(0,0,0,0.18); border-radius: 5px; font-weight: 600; }")
+        add_fav.clicked.connect(self._save_favorite)
+        bottom_row.addWidget(add_fav)
 
-    def _on_rgb(self):
-        if self._updating:
+        self._fav_colors = [QColor(h) for h in ("#007aff", "#34c759", "#ff9500", "#ff3b30", "#af52de", "#ffffff")]
+        self._fav_btns = []
+        for i, fc in enumerate(self._fav_colors):
+            fb = QPushButton(card)
+            fb.setFixedSize(22, 22)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.setStyleSheet(f"background: {fc.name()}; border: 1px solid rgba(0,0,0,0.2); border-radius: 4px;")
+            fb.clicked.connect(lambda _c=False, idx=i: self._pick_fav(idx))
+            self._fav_btns.append(fb)
+            bottom_row.addWidget(fb)
+        bottom_row.addStretch(1)
+        lay.addLayout(bottom_row)
+
+        self._wheel.colorPicked.connect(self._on_wheel_picked)
+        self._val_slider.valueChanged.connect(self._on_val_changed)
+        self._space_btn.currentIndexChanged.connect(self._on_space_changed)
+        for sl in self._c_sliders:
+            sl.valueChanged.connect(self._on_channel_changed)
+        self._opacity_slider.valueChanged.connect(self._on_opacity_changed)
+        self._hex_edit.editingFinished.connect(self._on_hex)
+
+        self.configure(self._color, self._supports_opacity)
+
+    def configure(self, c: QColor, supports_opacity: bool) -> None:
+        self._supports_opacity = supports_opacity
+        self._opacity_row.setVisible(supports_opacity)
+        self._apply_color(c, emit_signal=False)
+        self.sync_focus_appearance(True)
+
+    def sync_focus_appearance(self, app_active: bool) -> None:
+        if self._last_app_active == app_active:
             return
-        self._set_color(QColor(
-            self._rgb_sliders["R"].value(),
-            self._rgb_sliders["G"].value(),
-            self._rgb_sliders["B"].value(),
-        ))
-
-    def _on_hex(self):
-        col = QColor(self._hex_edit.text().strip())
-        if col.isValid():
-            self._set_color(col)
+        self._last_app_active = app_active
+        self._close_dot.set_active_mix(1.0 if app_active else 0.0)
+        self._title_lbl.setStyleSheet(
+            f"font-weight: 600; font-size: 12px; color: {'#1d1d1f' if app_active else '#8e8e93'};"
+        )
 
     def selected_color(self) -> QColor:
         return self._color
+
+    def _set_mode(self, m: int) -> None:
+        for i, b in enumerate(self._mode_btns):
+            b.setChecked(i == m)
+        self._page_wheel.setVisible(m == 0)
+        self._page_sliders.setVisible(m == 1)
+        self._page_palettes.setVisible(m == 2)
+
+    def _start_eyedropper(self) -> None:
+        self._sampling_screen = True
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.grabMouse(Qt.CursorShape.CrossCursor)
+
+    def _save_favorite(self) -> None:
+        self._fav_colors[self._next_fav_idx] = QColor(self._color)
+        self._fav_btns[self._next_fav_idx].setStyleSheet(
+            f"background: {self._color.name(QColor.NameFormat.HexArgb)}; border: 1px solid rgba(0,0,0,0.22); border-radius: 4px;"
+        )
+        self._next_fav_idx = (self._next_fav_idx + 1) % 6
+
+    def _pick_fav(self, idx: int) -> None:
+        c = QColor(self._fav_colors[idx])
+        if not self._supports_opacity:
+            c.setAlpha(255)
+        self._apply_color(c, emit_signal=True)
+
+    def _pick_palette(self, hx: str) -> None:
+        c = QColor(hx)
+        c.setAlpha(self._opacity_slider.value() if self._supports_opacity else 255)
+        self._apply_color(c, emit_signal=True)
+
+    def _on_wheel_picked(self, c: QColor) -> None:
+        out = QColor(c)
+        out.setAlpha(self._opacity_slider.value() if self._supports_opacity else 255)
+        self._apply_color(out, emit_signal=True)
+
+    def _on_val_changed(self, val: int) -> None:
+        if self._syncing:
+            return
+        h, s, _v, _a = self._color.getHsvF()
+        c = QColor.fromHsvF(0.0 if h < 0 else h, s, val / 100.0)
+        c.setAlpha(self._opacity_slider.value() if self._supports_opacity else 255)
+        self._apply_color(c, emit_signal=True)
+
+    def _on_space_changed(self, idx: int) -> None:
+        self._slider_space = idx
+        self._apply_color(self._color, emit_signal=False)
+
+    def _on_channel_changed(self, _v: int) -> None:
+        if self._syncing:
+            return
+        a = self._opacity_slider.value() if self._supports_opacity else 255
+        if self._slider_space == 0:
+            c = QColor(self._c_sliders[0].value(), self._c_sliders[1].value(), self._c_sliders[2].value(), a)
+        elif self._slider_space == 1:
+            c = QColor.fromHsvF(self._c_sliders[0].value() / 360.0, self._c_sliders[1].value() / 100.0, self._c_sliders[2].value() / 100.0)
+            c.setAlpha(a)
+        else:
+            g = self._c_sliders[0].value()
+            c = QColor(g, g, g, a)
+        self._apply_color(c, emit_signal=True)
+
+    def _on_opacity_changed(self, a: int) -> None:
+        if self._syncing:
+            return
+        c = QColor(self._color)
+        c.setAlpha(a)
+        self._apply_color(c, emit_signal=True)
+
+    def _on_hex(self) -> None:
+        if self._syncing:
+            return
+        t = self._hex_edit.text().strip()
+        if not t.startswith("#"):
+            t = "#" + t
+        c = QColor(t)
+        if c.isValid():
+            if not self._supports_opacity:
+                c.setAlpha(255)
+            self._apply_color(c, emit_signal=True)
+
+    def _apply_color(self, c: QColor, emit_signal: bool) -> None:
+        if not c.isValid():
+            return
+        self._syncing = True
+        self._color = QColor(c)
+        if not self._supports_opacity:
+            self._color.setAlpha(255)
+        h, s, v, _a = self._color.getHsvF()
+        if h < 0:
+            h = 0.0
+        self._wheel.set_hsv(h * 360.0, s, v)
+        self._val_slider.set_value(int(round(v * 100.0)))
+        self._val_slider.set_gradient(QColor(Qt.GlobalColor.black), QColor.fromHsvF(h, s, 1.0))
+
+        if self._slider_space == 0:
+            for lbl, name in zip(self._c_lbls, ("Red", "Green", "Blue")):
+                lbl.setText(name)
+            for idx in (1, 2):
+                self._c_lbls[idx].setVisible(True)
+                self._c_sliders[idx].setVisible(True)
+                self._c_vals[idx].setVisible(True)
+            for sl in self._c_sliders:
+                sl.set_range(0, 255)
+            r, g, b = self._color.red(), self._color.green(), self._color.blue()
+            self._c_sliders[0].set_value(r)
+            self._c_sliders[1].set_value(g)
+            self._c_sliders[2].set_value(b)
+            self._c_sliders[0].set_gradient(QColor(0, g, b), QColor(255, g, b))
+            self._c_sliders[1].set_gradient(QColor(r, 0, b), QColor(r, 255, b))
+            self._c_sliders[2].set_gradient(QColor(r, g, 0), QColor(r, g, 255))
+            self._c_vals[0].setText(str(r))
+            self._c_vals[1].setText(str(g))
+            self._c_vals[2].setText(str(b))
+        elif self._slider_space == 1:
+            for lbl, name in zip(self._c_lbls, ("Hue", "Sat", "Bright")):
+                lbl.setText(name)
+            for idx in (1, 2):
+                self._c_lbls[idx].setVisible(True)
+                self._c_sliders[idx].setVisible(True)
+                self._c_vals[idx].setVisible(True)
+            self._c_sliders[0].set_range(0, 359)
+            self._c_sliders[1].set_range(0, 100)
+            self._c_sliders[2].set_range(0, 100)
+            hd, sp, vp = int(round(h * 360.0)) % 360, int(round(s * 100.0)), int(round(v * 100.0))
+            self._c_sliders[0].set_value(hd)
+            self._c_sliders[1].set_value(sp)
+            self._c_sliders[2].set_value(vp)
+            self._c_sliders[0].set_rainbow(True)
+            self._c_sliders[1].set_gradient(QColor.fromHsvF(h, 0.0, v), QColor.fromHsvF(h, 1.0, v))
+            self._c_sliders[2].set_gradient(QColor(Qt.GlobalColor.black), QColor.fromHsvF(h, s, 1.0))
+            self._c_vals[0].setText(f"{hd}°")
+            self._c_vals[1].setText(f"{sp}%")
+            self._c_vals[2].setText(f"{vp}%")
+        else:
+            self._c_lbls[0].setText("Gray")
+            for idx in (1, 2):
+                self._c_lbls[idx].setVisible(False)
+                self._c_sliders[idx].setVisible(False)
+                self._c_vals[idx].setVisible(False)
+            from PySide6.QtGui import qGray
+            gv = qGray(self._color.rgb())
+            self._c_sliders[0].set_range(0, 255)
+            self._c_sliders[0].set_value(gv)
+            self._c_sliders[0].set_gradient(QColor(Qt.GlobalColor.black), QColor(Qt.GlobalColor.white))
+            self._c_vals[0].setText(str(gv))
+
+        self._opacity_slider.set_value(self._color.alpha())
+        op0 = QColor(self._color); op0.setAlpha(0)
+        op1 = QColor(self._color); op1.setAlpha(255)
+        self._opacity_slider.set_gradient(op0, op1, checkerboard=True)
+        self._opacity_lbl.setText(f"{int(round(self._color.alpha() * 100.0 / 255.0))}%")
+
+        hx = _format_mac_color_hex(self._color, self._supports_opacity)
+        self._hex_edit.setText(hx.lstrip("#"))
+        self._preview_chip.setStyleSheet(
+            f"background: {self._color.name(QColor.NameFormat.HexArgb)}; border: 1px solid rgba(0,0,0,0.22); border-radius: 5px;"
+        )
+        self._syncing = False
+        if emit_signal:
+            self.colorSelected.emit(QColor(self._color))
+
+    def eventFilter(self, obj, event):
+        if obj is self._close_dot:
+            et = event.type()
+            if et in (QEvent.Type.Enter, QEvent.Type.HoverEnter, QEvent.Type.HoverMove):
+                self._close_dot.glyph_opacity = 1.0
+                self._close_dot.update()
+            elif et in (QEvent.Type.Leave, QEvent.Type.HoverLeave):
+                self._close_dot.glyph_opacity = 0.0
+                self._close_dot.update()
+        return super().eventFilter(obj, event)
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ActivationChange:
+            self.activationChanged.emit(self.isActiveWindow())
+        super().changeEvent(event)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self.activationChanged.emit(False)
+
+    def mousePressEvent(self, event):
+        if self._sampling_screen:
+            self._sampling_screen = False
+            self.releaseMouse()
+            self.unsetCursor()
+            if event.button() == Qt.MouseButton.LeftButton:
+                gp = event.globalPosition().toPoint()
+                scr = QGuiApplication.screenAt(gp) or QGuiApplication.primaryScreen()
+                if scr is not None:
+                    img = scr.grabWindow(0, gp.x(), gp.y(), 1, 1).toImage()
+                    if not img.isNull():
+                        sampled = img.pixelColor(0, 0)
+                        if sampled.isValid():
+                            sampled.setAlpha(self._opacity_slider.value() if self._supports_opacity else 255)
+                            self._apply_color(sampled, emit_signal=True)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
+class MacColorWell(QWidget):
+    """macOS NSColorWell supporting .expanded, .minimal, and .compact styles."""
+
+    colorChanged = Signal(QColor)
+
+    def __init__(self, initial: QColor, supports_opacity: bool = True, style_mode: str = "expanded", on_open_panel=None, parent=None):
+        super().__init__(parent)
+        self._color = QColor(initial) if initial.isValid() else QColor("#007aff")
+        self._supports_opacity = supports_opacity
+        if not supports_opacity:
+            self._color.setAlpha(255)
+        self._style_mode = style_mode
+        self._on_open_panel = on_open_panel
+        self.setFixedSize(66 if style_mode == "expanded" else 46, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_color(self, c: QColor, emit_signal: bool = False) -> None:
+        if not c.isValid():
+            return
+        self._color = QColor(c)
+        if not self._supports_opacity:
+            self._color.setAlpha(255)
+        self.update()
+        if emit_signal:
+            self.colorChanged.emit(QColor(self._color))
+
+    def current_color(self) -> QColor:
+        return QColor(self._color)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform, True)
+        full = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        frame_path = QPainterPath()
+        frame_path.addRoundedRect(full, 6.0, 6.0)
+        p.fillPath(frame_path, QColor(246, 246, 248))
+
+        if self._style_mode != "expanded":
+            sw = full.adjusted(2.5, 2.5, -2.5, -2.5)
+            if self._color.alpha() < 255:
+                _draw_checkerboard(p, sw, 4.0)
+            sw_path = QPainterPath()
+            sw_path.addRoundedRect(sw, 4.0, 4.0)
+            p.fillPath(sw_path, self._color)
+            p.setPen(QPen(QColor(0, 0, 0, 20), 0.75))
+            p.drawPath(sw_path)
+            p.setPen(QPen(QColor(0, 0, 0, 46), 1.0))
+            p.drawPath(frame_path)
+            p.end()
+            return
+
+        sw_rect = QRectF(full.left() + 2.5, full.top() + 2.5, 39.0, full.height() - 5.0)
+        if self._color.alpha() < 255:
+            _draw_checkerboard(p, sw_rect, 4.0)
+        sw_path = QPainterPath()
+        sw_path.addRoundedRect(sw_rect, 4.0, 4.0)
+        p.fillPath(sw_path, self._color)
+        p.setPen(QPen(QColor(0, 0, 0, 20), 0.75))
+        p.drawPath(sw_path)
+
+        div_x = full.right() - 21.0
+        p.setPen(QPen(QColor(0, 0, 0, 32), 1.0))
+        p.drawLine(QPointF(div_x, full.top() + 3.5), QPointF(div_x, full.bottom() - 3.5))
+
+        center = QPointF(div_x + 10.5, full.center().y())
+        grad = QConicalGradient(center, 0)
+        for pos, hx in ((0.00, "#ff3b30"), (0.17, "#ff9500"), (0.33, "#ffcc00"),
+                        (0.50, "#34c759"), (0.67, "#007aff"), (0.83, "#af52de"), (1.00, "#ff3b30")):
+            grad.setColorAt(pos, QColor(hx))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(center, 6.0, 6.0)
+        p.setBrush(QColor(246, 246, 248))
+        p.drawEllipse(center, 2.3, 2.3)
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 46), 1.0))
+        p.drawPath(frame_path)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._style_mode == "minimal" or (self._style_mode == "expanded" and event.position().x() < self.width() - 22):
+                self._open_quick_popover()
+            elif self._on_open_panel is not None:
+                self._on_open_panel(self)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def _open_quick_popover(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: rgba(250,250,252,0.98); border: 1px solid rgba(0,0,0,0.16); border-radius: 10px; padding: 6px; }"
+            "QMenu::item { padding: 5px 10px; border-radius: 6px; color: #1d1d1f; }"
+            "QMenu::item:selected { background: #007aff; color: #ffffff; }"
+        )
+        grid_w = QWidget(menu)
+        grid = QGridLayout(grid_w)
+        grid.setContentsMargins(4, 4, 4, 4)
+        grid.setSpacing(4)
+        swatches = [
+            "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#007aff",
+            "#5856d6", "#af52de", "#ff2d55", "#a2845e", "#8e8e93", "#1d1d1f",
+            "#ff8a80", "#ffd180", "#ffff8d", "#b9f6ca", "#80d8ff", "#82b1ff",
+            "#b388ff", "#ea80fc", "#ff80ab", "#d7ccc8", "#e5e5ea", "#ffffff",
+        ]
+        for i, hx in enumerate(swatches):
+            sb = QPushButton(grid_w)
+            sb.setFixedSize(20, 20)
+            sb.setCursor(Qt.CursorShape.PointingHandCursor)
+            sb.setStyleSheet(f"background: {hx}; border: 1px solid rgba(0,0,0,0.22); border-radius: 4px;")
+            sb.clicked.connect(lambda _c=False, col_hx=hx, m=menu: (self.set_color(QColor(col_hx), emit_signal=True), m.close()))
+            grid.addWidget(sb, i // 6, i % 6)
+        wa = QWidgetAction(menu)
+        wa.setDefaultWidget(grid_w)
+        menu.addAction(wa)
+        menu.addSeparator()
+        show_act = menu.addAction("Show Colors...")
+        if self._on_open_panel is not None:
+            show_act.triggered.connect(lambda _c=False: self._on_open_panel(self))
+        menu.popup(self.mapToGlobal(QPoint(0, self.height() + 4)))
 
 
 class MacChartView(QWidget):

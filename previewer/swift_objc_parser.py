@@ -96,8 +96,23 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
                     depth -= 1
             pos += 1
         body_block = src[cm.end():max(cm.end(), pos - 1)]
-        m_items = re.findall(r'Button\(\s*"([^"]+)"', body_block)
-        menus.append({"title": cm.group(1), "items": m_items or ["Action"]})
+        m_items = []
+        for bm in re.finditer(r'Button\(\s*"([^"]+)"\s*\)\s*\{', body_block):
+            b_pos = bm.end()
+            b_depth = 1
+            while b_pos < len(body_block) and b_depth > 0:
+                if body_block[b_pos] == "{":
+                    b_depth += 1
+                elif body_block[b_pos] == "}":
+                    b_depth -= 1
+                b_pos += 1
+            tail = body_block[b_pos:b_pos + 60].lstrip()
+            m_ks = re.match(r'\.keyboardShortcut\(\s*"([^"]+)"', tail)
+            if m_ks:
+                m_items.append({"title": bm.group(1), "shortcut": f"Ctrl+{m_ks.group(1).upper()}"})
+            else:
+                m_items.append({"title": bm.group(1), "shortcut": ""})
+        menus.append({"title": cm.group(1), "items": m_items or [{"title": "Action", "shortcut": ""}]})
     if not menus and ("CommandGroup" in src or ".commands" in src):
         menus = [{"title": "File", "items": ["New", "Open...", "Close"]}, {"title": "View", "items": ["Reload", "Zoom"]}]
 
@@ -107,11 +122,37 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
     b_start = body_src.find("{")
     lines = body_src[b_start + 1 :].splitlines() if b_start != -1 else body_src.splitlines()
 
+    _COLOR_MAP = {
+        "blue": "#007aff", "red": "#ff3b30", "green": "#34c759", "orange": "#ff9500",
+        "purple": "#af52de", "yellow": "#ffcc00", "pink": "#ff2d55", "cyan": "#32ade6",
+        "mint": "#00c7be", "teal": "#30b0c7", "indigo": "#5856d6", "brown": "#a2845e",
+        "gray": "#8e8e93", "white": "#ffffff", "black": "#000000", "clear": "#00000000",
+    }
+
+    def _resolve_color_expr(expr: str) -> str:
+        ex = expr.strip()
+        op = 1.0
+        m_op = re.search(r'\.opacity\(\s*([0-9.]+)\s*\)', ex)
+        if m_op:
+            op = max(0.0, min(1.0, float(m_op.group(1))))
+            ex = ex[:m_op.start()].strip()
+        name = ex.replace("Color.", "").lstrip(".").strip()
+        base = _COLOR_MAP.get(name, "#007aff")
+        if op < 0.999 and len(base) == 7:
+            a = int(round(op * 255.0))
+            return f"#{a:02x}{base[1:]}"
+        return base
+
+    color_state_vars = {}
+    for m in re.finditer(r'@State\s+(?:private\s+)?var\s+(\w+)\s*(?::\s*Color\s*)?=\s*((?:Color)?\.\w+(?:\.opacity\([0-9.]+\))?)', src):
+        color_state_vars[m.group(1)] = _resolve_color_expr(m.group(2))
+
     root_win = _make_node("swui_win", "NSWindow", (0.0, 0.0, win_w, win_h), win_title)
     state_vars = {
         m.group(1): (m.group(2) == "true")
         for m in re.finditer(r'@State\s+(?:private\s+)?var\s+(\w+)\s*(?::\s*\w+\s*)?=\s*(true|false)', src)
     }
+    state_vars.update(color_state_vars)
     if state_vars:
         root_win["state_vars"] = state_vars
     root_win["appearance"] = appearance
@@ -470,9 +511,39 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
             _current_parent()["children"].append(_make_node(_next_id("dp"), "NSDatePicker", text=m_dp.group(1)))
             continue
 
-        m_cp = re.match(r'^ColorPicker\(\s*"([^"]*)"', line)
+        m_cp = re.match(r'^ColorPicker\(\s*"([^"]*)"(.*)$', line)
         if m_cp:
-            _current_parent()["children"].append(_make_node(_next_id("cp"), "NSColorWell", text=m_cp.group(1)))
+            cp_node = _make_node(_next_id("cp"), "NSColorWell", text=m_cp.group(1))
+            rest_cp = m_cp.group(2)
+            m_sel = re.search(r'selection\s*:\s*\$(\w+)', rest_cp)
+            if m_sel:
+                cp_node["bind_var"] = m_sel.group(1)
+                if m_sel.group(1) in color_state_vars:
+                    cp_node["color_hex"] = color_state_vars[m_sel.group(1)]
+            if "supportsOpacity: false" in rest_cp:
+                cp_node["supports_opacity"] = False
+            _current_parent()["children"].append(cp_node)
+            continue
+
+        m_cp_custom = re.match(r'^ColorPicker\(\s*selection\s*:\s*\$(\w+)(.*)$', line)
+        if m_cp_custom:
+            cp_node = _make_node(_next_id("cp"), "NSColorWell", text="Custom Color")
+            cp_node["bind_var"] = m_cp_custom.group(1)
+            if m_cp_custom.group(1) in color_state_vars:
+                cp_node["color_hex"] = color_state_vars[m_cp_custom.group(1)]
+            if "supportsOpacity: false" in m_cp_custom.group(2):
+                cp_node["supports_opacity"] = False
+            _current_parent()["children"].append(cp_node)
+            if opens > closes:
+                brace_depth += opens - closes
+                stack.append((brace_depth, cp_node))
+            continue
+
+        if re.match(r'^(\w+)$', line) and line in color_state_vars:
+            cv_node = _make_node(_next_id("colv"), "ColorView", text="")
+            cv_node["bind_var"] = line
+            cv_node["color_hex"] = color_state_vars[line]
+            _current_parent()["children"].append(cv_node)
             continue
 
         if line.startswith("Chart"):
@@ -657,6 +728,12 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
                 last_node["is_bold"] = True
             if ".pickerStyle(.menu)" in line and last_node.get("class") == "NSSegmentedControl":
                 last_node["class"] = "NSPopUpButton"
+            if ".colorPickerWellStyle(.expanded)" in line:
+                last_node["well_style"] = "expanded"
+            elif ".colorPickerWellStyle(.minimal)" in line:
+                last_node["well_style"] = "minimal"
+            elif ".colorPickerWellStyle(.compact)" in line:
+                last_node["well_style"] = "compact"
             if ".buttonStyle(.borderedProminent)" in line:
                 last_node["btn_style"] = "primary"
             elif ".buttonStyle(.borderless)" in line or ".buttonStyle(.plain)" in line:

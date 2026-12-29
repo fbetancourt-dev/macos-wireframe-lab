@@ -1,0 +1,4 @@
+module MixedObjCBridge {
+    header "MixedObjCBridge.h"
+    export *
+}

@@ -118,4 +118,25 @@ Todas las capturas de Linux se generan automáticamente en `out/crops/` mediante
 
 | Control / Componente macOS | Equivalente planeado en Ubuntu (PySide6 / Qt6) | Estado |
 | :--- | :--- | :---: |
-| *(Todos los controles del roadmap completados)* | *—* | ✅ **0 pendientes** |
+| `NSToolbar` / `NSBezierPath` programático | `QToolBar` / `QPainterPath` en C ABI | 🟡 |
+
+---
+
+## 7. Evidencia Verificada del Runtime Nativo (Swift 6.4 + GNUstep ObjC + Qt6 ABI)
+
+A diferencia de las secciones 1–5 (correspondientes al parser/runner PySide6 anterior), esta tabla documenta únicamente capacidades compiladas y verificadas directamente sobre binarios ELF nativos (`swiftc -g` + `clang -g` + `libMacOSShimQt.so` + `gnustep-base`):
+
+| Capacidad Nativa | Estado | Evidencia / Test Reproducible |
+| :--- | :---: | :--- |
+| **SwiftUI `@State` + `@Binding` (`QTest::mouseClick` / `keyClicks`)** | ✅ Verificado | `tests/run_e2e_suite.sh` -> `tests/e2e_swift_suite.swift` |
+| **Multi-ventana y menús por ventana (`SwiftUIAppHost.openWindow`)** | ✅ Verificado | `/tmp/test_r1_multiwindow.swift` (`WinAView` + `WinBView` independientes) |
+| **Callback Ownership (`mac_view_bind_release`) & `.sheet` sin fugas** | ✅ Verificado | `tests/e2e_swift_suite.swift` + `/tmp/test_p0_ownership.swift` (`liveCount == 1`) |
+| **Preservación de foco, cursor y scroll tras re-render `@State`** | ✅ Verificado | `MacOSShim.cpp::setShimContent` |
+| **AppKit `NSResponder`, `NSControl`, `NSOpenPanel`, `NSAlert`, `.fullSizeContentView` (`1<<15`)** | ✅ Verificado | `swift_shim/AppKit.swift` + `/tmp/test_p1_appkit.swift` + `EagleViewDesktop` |
+| **`Alamofire` (HTTP real vía `FoundationNetworking`) & `GRDB` (SQLite3 real vía `libsqlite3.so.0`)** | ✅ Verificado | `swift_shim/Alamofire.swift`, `swift_shim/GRDB.swift` + `/tmp/test_real_shims.swift` |
+| **Objective-C (`clang -g -fobjc-arc`) + GNUstep `libobjc2` + `Foundation` (`NSXMLDocument`, `NSTimer`, `NSRunLoop`)** | ✅ Verificado | `tests/run_e2e_suite.sh` -> `tests/e2e_objc_suite.m` |
+| **Proceso mixto Swift ↔ Objective-C (`@_cdecl` + C ABI en mismo binario ELF)** | ✅ Verificado | `tests/run_e2e_suite.sh` -> `tests/mixed_bridge/` |
+| **GNOME Shell Wayland Global Menu (`id`, `gen`, `enabled`, `Ornament.CHECK`/`DOT`)** | ✅ Verificado | `MacOSShim.cpp` + `macos-global-menu@fbetancourt.gemini/extension.js` |
+| **App Desktop portada de Xcode (`EAGLEView Desktop` `.brd`/`.sch` + `NSOpenPanel`)** | ✅ Verificado (build + preview) | `~/Gemini/eagleview-desktop/` (`preview_brd.png`, `preview_sch.png`) |
+
+> **Alcance y exclusiones explícitas:** Esta matriz refleja únicamente las pruebas ejecutadas arriba. Quedan fuera de este pase: paridad completa de frameworks Apple, `NSToolbar` / `NSBezierPath` programático (pendientes en §6), Objective-C++ / C embebido, fidelidad completa de geometría EAGLE (`<polygon>`, `curve`, `>NAME`/`>VALUE`, `<bus>`, rotación/mirror de pads SMD), e integración interactiva en vivo de GNOME/Wayland (que requiere sesión gráfica).
