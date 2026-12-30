@@ -99,6 +99,7 @@ struct GoldenGateDemoView: View {
                 }
             }
         }
+        .frame(minWidth: 720, minHeight: 540)
         .sheet(isPresented: $showSheet) {
             SheetCounterView {
                 showSheet = false
