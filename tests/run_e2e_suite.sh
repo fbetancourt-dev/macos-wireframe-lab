@@ -39,7 +39,16 @@ clang -g -fobjc-arc -fblocks $(gnustep-config --objc-flags) \
   -Wl,-rpath,"$GNUSTEP_PREFIX/lib" -Wl,-rpath,"$SHIM_LIB" \
   -o "$OUT_DIR/e2e_objc_suite"
 
-echo "[3/4] Compiling Mixed Swift <-> ObjC GNUstep Suite..."
+echo "[3/5] Compiling Objective-C++ (.mm) + GNUstep E2E Suite..."
+clang++ -x objective-c++ -std=c++20 -g -fobjc-arc -fblocks $(gnustep-config --objc-flags) \
+  -I"$GNUSTEP_PREFIX/include" -I"$SHIM_INC" \
+  "$SCRIPT_DIR/e2e_objcpp_suite.mm" \
+  -L"$GNUSTEP_PREFIX/lib" -lgnustep-base -lobjc \
+  -L"$SHIM_LIB" -lMacOSShimQt -lMacOSShimQtTest \
+  -Wl,-rpath,"$GNUSTEP_PREFIX/lib" -Wl,-rpath,"$SHIM_LIB" \
+  -o "$OUT_DIR/e2e_objcpp_suite"
+
+echo "[4/5] Compiling Mixed Swift <-> ObjC GNUstep Suite..."
 clang -g -fobjc-arc -fblocks $(gnustep-config --objc-flags) \
   -I"$GNUSTEP_PREFIX/include" -I"$BRIDGE_DIR" \
   -c "$BRIDGE_DIR/MixedObjCBridge.m" -o "$OUT_DIR/MixedObjCBridge.o"
@@ -56,8 +65,9 @@ swiftc -g -parse-as-library \
   -Xlinker -rpath -Xlinker "$GNUSTEP_PREFIX/lib" \
   -o "$OUT_DIR/mixed_swift_objc"
 
-echo "[4/4] Running all headless E2E suites..."
+echo "[5/5] Running all headless E2E suites..."
 timeout 20s "$OUT_DIR/e2e_swift_suite"
 timeout 20s "$OUT_DIR/e2e_objc_suite" "$FIXTURE_BRD"
+timeout 20s "$OUT_DIR/e2e_objcpp_suite"
 timeout 20s "$OUT_DIR/mixed_swift_objc" "$FIXTURE_BRD"
-echo "[OK] ALL 3 E2E SUITES PASSED"
+echo "[OK] ALL 4 E2E SUITES PASSED"

@@ -224,7 +224,19 @@ struct E2ESwiftSuite {
                                                     assert(mac_test_click_toolbar_item(tbWin.handle, "Zoom Fit") == 1, "NSToolbar click failed")
                                                     assert(toolbarFired == true, "NSToolbar callback did not fire")
                                                     tbWin.toolbar = nil
-                                                    print("[PASS] E2E AppKit NSBezierPath (nonZero/evenOdd/arc/clear) + NSToolbar + @Binding verified")
+
+                                                    // Absolute positioning (NSView frame) & Legacy Cocoa (NSPanel, NSMatrix, NSForm)
+                                                    let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+                                                    let absChild = NSView(frame: NSRect(x: 20, y: 30, width: 120, height: 40))
+                                                    hostView.addSubview(absChild)
+                                                    let matrix = NSMatrix(frame: NSRect(x: 0, y: 0, width: 200, height: 80), numberOfRows: 2, numberOfColumns: 2)
+                                                    assert(matrix.cell(atRow: 1, column: 1)?.title == "Cell 1,1", "NSMatrix cell lookup failed")
+                                                    let form = NSForm(frame: NSRect(x: 0, y: 0, width: 240, height: 60))
+                                                    let fcell = form.addEntry("Host:")
+                                                    assert(fcell.title == "Host:" && form.entries.count == 1, "NSForm addEntry failed")
+                                                    let panel = NSPanel(contentRect: NSMakeRect(0, 0, 260, 140), styleMask: [.titled], backing: .buffered, defer: false)
+                                                    assert(panel.isFloatingPanel == true, "NSPanel default failed")
+                                                    print("[PASS] E2E AppKit NSBezierPath (nonZero/evenOdd/arc/clear) + NSToolbar + @Binding + Legacy Cocoa verified")
                                                     exit(0)
                                                 }
                                             }

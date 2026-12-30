@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include "MacOSShim.h"
 #include "MacOSShimTest.h"
 
@@ -20,6 +21,30 @@ static void _onObjCBtn(void* ud) {
     NSString* txt = [NSString stringWithFormat:@"ObjC Clicks: %d", g_btnClicks];
     mac_label_set_text(g_lbl, [txt UTF8String]);
 }
+
+@interface DynamicModel : NSObject
+@property (nonatomic, copy) NSString* title;
+- (NSString*)greet;
+- (NSString*)swizzledGreet;
+@end
+
+@implementation DynamicModel
+- (NSString*)greet { return @"original"; }
+- (NSString*)swizzledGreet { return @"swizzled"; }
+@end
+
+@interface KVOObserver : NSObject
+@property (nonatomic, copy) NSString* observed;
+@end
+
+@implementation KVOObserver
+- (void)observeValueForKeyPath:(NSString*)kp ofObject:(id)obj change:(NSDictionary*)chg context:(void*)ctx {
+    (void)obj; (void)ctx;
+    if ([kp isEqualToString:@"title"]) {
+        self.observed = chg[NSKeyValueChangeNewKey];
+    }
+}
+@end
 
 @interface E2EDriver : NSObject
 - (void)runChecks:(NSTimer*)t;
@@ -47,6 +72,23 @@ int main(int argc, char** argv) {
         NSArray* els = [xml nodesForXPath:@"//board/elements/element" error:&err];
         assert([els count] == 2);
         printf("[PASS] E2E ObjC GNUstep NSXMLDocument parsed 2 board elements\n");
+
+        // Dynamic runtime: NSClassFromString, performSelector:, KVC, KVO, Swizzling
+        Class cls = NSClassFromString(@"DynamicModel");
+        assert(cls != Nil);
+        id dyn = [[cls alloc] init];
+        KVOObserver* obs = [KVOObserver new];
+        [dyn addObserver:obs forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:NULL];
+        [dyn setValue:@"GoldenGate" forKey:@"title"];
+        assert([[dyn valueForKey:@"title"] isEqualToString:@"GoldenGate"]);
+        assert([obs.observed isEqualToString:@"GoldenGate"]);
+        [dyn removeObserver:obs forKeyPath:@"title"];
+        assert([[dyn performSelector:@selector(greet)] isEqualToString:@"original"]);
+        Method m1 = class_getInstanceMethod(cls, @selector(greet));
+        Method m2 = class_getInstanceMethod(cls, @selector(swizzledGreet));
+        method_exchangeImplementations(m1, m2);
+        assert([[dyn performSelector:@selector(greet)] isEqualToString:@"swizzled"]);
+        printf("[PASS] E2E ObjC Dynamic Runtime (NSClassFromString, performSelector, KVC/KVO, Swizzling) verified\n");
 
         g_app = mac_app_init(argc, argv);
         g_win = mac_window_create("E2E ObjC Suite", 480, 300, 0);

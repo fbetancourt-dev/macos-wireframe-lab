@@ -813,8 +813,9 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
 
 
 def _parse_appkit(src: str, path: str) -> Dict[str, Any]:
-    """Parse Objective-C (.m) or Swift (.swift) AppKit windows, controls, and NSLayoutConstraint."""
-    is_objc = path.lower().endswith(".m") or "@implementation" in src
+    """Parse Objective-C (.m), Objective-C++ (.mm), or Swift (.swift) AppKit windows, controls, and NSLayoutConstraint."""
+    is_objc = path.lower().endswith((".m", ".mm")) or "@implementation" in src
+    is_objcpp = path.lower().endswith(".mm") or ("std::" in src and "@implementation" in src)
     win_w, win_h = 520.0, 340.0
     m_rect = re.search(r'(?:initWithContentRect|contentRect)\s*:\s*(?:NSMakeRect|NSRect\s*\(\s*x\s*:\s*[^,]+,\s*y\s*:\s*[^,]+,\s*width\s*:\s*|NSMakeRect\s*\(\s*[^,]+,\s*[^,]+,\s*)(\d+(?:\.\d+)?)\s*,\s*(?:height\s*:\s*)?(\d+(?:\.\d+)?)', src)
     if not m_rect:

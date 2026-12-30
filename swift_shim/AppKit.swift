@@ -128,7 +128,15 @@ public final class NSLayoutDimension {
 open class NSView: NSResponder {
     public var handle: MacViewHandle
     public var subviews: [NSView] = []
-    public var frame: NSRect = NSRect(x: 0, y: 0, width: 0, height: 0)
+    public var frame: NSRect = NSRect(x: 0, y: 0, width: 0, height: 0) {
+        didSet {
+            if translatesAutoresizingMaskIntoConstraints && (frame.width > 0 || frame.height > 0) {
+                let parentH = Int32(superview?.frame.height ?? 0)
+                mac_view_set_frame(handle, Int32(frame.x), Int32(frame.y), Int32(frame.width), Int32(frame.height), parentH)
+            }
+        }
+    }
+    public weak var superview: NSView? = nil
     public var translatesAutoresizingMaskIntoConstraints: Bool = true
     public var _reqW: Int32 = 0
     public var _reqH: Int32 = 0
@@ -150,9 +158,21 @@ open class NSView: NSResponder {
         self.init(handle: mac_view_create())
     }
 
+    public convenience init(frame: NSRect) {
+        self.init(handle: mac_view_create())
+        self.frame = frame
+        if frame.width > 0 || frame.height > 0 {
+            mac_view_set_frame_size(handle, Int32(frame.width), Int32(frame.height))
+        }
+    }
+
     open func addSubview(_ view: NSView) {
+        view.superview = self
         subviews.append(view)
         mac_view_add_subview(handle, view.handle)
+        if view.translatesAutoresizingMaskIntoConstraints && (view.frame.width > 0 || view.frame.height > 0) {
+            mac_view_set_frame(view.handle, Int32(view.frame.x), Int32(view.frame.y), Int32(view.frame.width), Int32(view.frame.height), Int32(self.frame.height))
+        }
     }
 }
 
@@ -433,7 +453,7 @@ public final class NSTabView: NSView {
     }
 }
 
-public final class NSWindow: NSResponder {
+open class NSWindow: NSResponder {
     public let handle: MacWindowHandle
     public var contentView: NSView? {
         didSet {
@@ -957,5 +977,86 @@ public final class NSBezierPath {
 
     public var elementCount: Int {
         Int(mac_bezier_element_count(handle))
+    }
+}
+
+// MARK: - Legacy Cocoa Controls (NSPanel, NSCell, NSMatrix, NSForm)
+
+open class NSPanel: NSWindow {
+    public var isFloatingPanel: Bool = true
+    public var becomesKeyOnlyIfNeeded: Bool = false
+    public var worksWhenModal: Bool = true
+}
+
+open class NSCell: NSObject {
+    public var title: String = ""
+    public var stringValue: String = ""
+    public var state: Int = 0
+
+    public init(textCell string: String = "") {
+        self.title = string
+        self.stringValue = string
+        super.init()
+    }
+}
+
+open class NSMatrix: NSView {
+    public let numberOfRows: Int
+    public let numberOfColumns: Int
+    public private(set) var cells: [NSCell] = []
+    public private(set) var selectedRow: Int = 0
+    public private(set) var selectedColumn: Int = 0
+
+    public init(frame: NSRect, mode: Int = 0, numberOfRows rows: Int, numberOfColumns cols: Int) {
+        _ = mode
+        self.numberOfRows = max(1, rows)
+        self.numberOfColumns = max(1, cols)
+        let vstack = mac_stack_create(1, 6)!
+        super.init(handle: vstack)
+        self.frame = frame
+        for r in 0..<self.numberOfRows {
+            let hstack = mac_stack_create(0, 8)!
+            for c in 0..<self.numberOfColumns {
+                let cell = NSCell(textCell: "Cell \(r),\(c)")
+                cells.append(cell)
+                let btn = NSButton(title: cell.title, target: nil, action: nil)
+                mac_stack_add_view(hstack, btn.handle, 0, 1)
+            }
+            mac_stack_add_view(vstack, hstack, 0, 1)
+        }
+    }
+
+    public func cell(atRow row: Int, column col: Int) -> NSCell? {
+        let idx = row * numberOfColumns + col
+        guard row >= 0 && row < numberOfRows && col >= 0 && col < numberOfColumns && idx < cells.count else { return nil }
+        return cells[idx]
+    }
+}
+
+open class NSForm: NSView {
+    public private(set) var entries: [(label: String, cell: NSCell, field: NSTextField)] = []
+    private let vstack: MacViewHandle
+
+    public init(frame: NSRect) {
+        self.vstack = mac_stack_create(1, 6)!
+        super.init(handle: self.vstack)
+        self.frame = frame
+    }
+
+    @discardableResult
+    public func addEntry(_ title: String) -> NSCell {
+        let rowStack = mac_stack_create(0, 8)!
+        let lbl = NSTextField(labelWithString: title)
+        let fld = NSTextField(string: "")
+        let cell = NSCell(textCell: title)
+        mac_stack_add_view(rowStack, lbl.handle, 0, 1)
+        mac_stack_add_view(rowStack, fld.handle, 1, 1)
+        mac_stack_add_view(vstack, rowStack, 0, 1)
+        entries.append((label: title, cell: cell, field: fld))
+        return cell
+    }
+
+    public func setEntryWidth(_ width: CGFloat) {
+        mac_view_set_frame_size(vstack, Int32(width), Int32(max(40, entries.count * 32)))
     }
 }

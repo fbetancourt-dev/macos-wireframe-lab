@@ -35,7 +35,7 @@ Leyenda:
 | Área con Scroll / Formularios | `ScrollView` / `Form` | `NSScrollView` | `NSScrollView` | ✅ | Renderiza `QScrollArea` |
 | Separadores y Espaciadores | `Divider()` / `Spacer()` | `NSBox` (`.separator`) | `NSBoxSeparator` | ✅ | Línea horizontal `1px` y espaciador |
 | Auto Layout (`NSLayoutConstraint`) | N/A (declarativo) | `NSLayoutConstraint.activate` | `NSLayoutConstraint` | ✅ | Parser extrae anchors + VFL y runtime aplica solver de geometría en canvas AppKit |
-| Posicionamiento absoluto (`NSMakeRect` / `NSRect`) | `.position(...)` | `NSRect(...)` | `NSMakeRect(...)` | 🟡 | Coordenadas Cocoa (bottom-left) en wireframe; flujo en runtime |
+| Posicionamiento absoluto (`NSMakeRect` / `NSRect`) | `.position(...)` | `NSRect(...)` | `NSMakeRect(...)` | ✅ | Coordenadas Cocoa (bottom-left) en wireframe y `NSView.frame`/`mac_view_set_frame` en runtime |
 | Grids (`LazyVGrid`, `Grid`, `NSGridView`) | `Grid` / `LazyVGrid` | `NSGridView` | `NSGridView` | ✅ | `QGridLayout` 2-col adaptativo |
 
 ---
@@ -70,9 +70,9 @@ Aquí se muestran las diferencias propias de cada lenguaje/paradigma (incluyendo
 | Capacidad / Paradigma | Objective-C (AppKit) | Swift (AppKit) | SwiftUI | Estado en Emulador | Notas |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **Sintaxis clásica Cocoa (`[obj msg:arg]`, `@"str"`, `NSMakeRect`)** | ✅ Soportado | N/A | N/A | ✅ | Exclusivo de Objective-C |
-| **Objective-C++ (`.mm`) / C puro embebido** | ✅ Nativo | N/A | N/A | ❌ | Requiere parseo C/C++ mixto |
-| **Runtime dinámico (`NSClassFromString`, `performSelector:`, KVC/KVO, Swizzling)** | ✅ Nativo | 🟡 Limitado (`@objc`) | N/A | 🟡 | Parser extrae `NSClassFromString`, `performSelector:` y KVC `setValue:forKey:` aplicándolo en runtime y `OSLog` |
-| **Controles legacy Cocoa (`NSCell`, `NSMatrix`, `NSForm`, `NSPanel`)** | ✅ Nativo | 🟡 Deprecado | N/A | 🟡 | `NSMatrix` y `NSForm` mapeados a `QGridLayout` |
+| **Objective-C++ (`.mm`) / C puro embebido** | ✅ Nativo | N/A | N/A | ✅ | `clang++ -x objective-c++ -std=c++20` + GNUstep ARC + Qt6 (`tests/e2e_objcpp_suite.mm`) |
+| **Runtime dinámico (`NSClassFromString`, `performSelector:`, KVC/KVO, Swizzling)** | ✅ Nativo | 🟡 Limitado (`@objc`) | N/A | ✅ | Verificado `NSClassFromString`, `performSelector:`, KVC, KVO y `method_exchangeImplementations` en `tests/e2e_objc_suite.m` |
+| **Controles legacy Cocoa (`NSCell`, `NSMatrix`, `NSForm`, `NSPanel`)** | ✅ Nativo | 🟡 Deprecado | N/A | ✅ | `NSPanel`, `NSCell`, `NSMatrix` y `NSForm` implementados en `AppKit.swift` + verificados en E2E |
 | **Carga de `.nib` / `.xib` compilados (`NSNib`)** | ✅ Nativo | ✅ Nativo | N/A | ✅ | Integrado directo en `macos_runtime_runner.py` vía `re_kit.nib_renderer` |
 | **Auto Layout programático (`NSLayoutConstraint.activate` / VFL)** | ✅ (`constraintsWithVisualFormat:` / Anchors) | ✅ Anchors | N/A | ✅ | Anchors Swift y VFL ObjC parseados y resueltos en geometría del canvas |
 | **Declarativo reactivo (`var body: some View`, `VStack`, `NavigationSplitView`)** | N/A | N/A | ✅ Nativo | ✅ | Exclusivo de SwiftUI (ObjC no tiene SwiftUI) |
