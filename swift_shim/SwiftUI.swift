@@ -885,7 +885,7 @@ public struct Button: View, _ShimRenderable, _ViewReconcilable, _ButtonCustomizi
     }
 }
 
-public struct Image: View, _ShimRenderable {
+public struct Image: View, _ShimRenderable, _ViewReconcilable {
     public let systemName: String
     public var width: Int32 = 64
     public var height: Int32 = 64
@@ -908,21 +908,46 @@ public struct Image: View, _ShimRenderable {
             mac_image_sf_create(cstr, width, height, ctx.dark)
         }
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, n.handle != nil {
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = _buildMacView(ctx: ctx)
+        return cur
+    }
 }
 
-public struct Spacer: View, _ShimRenderable {
+public struct Spacer: View, _ShimRenderable, _ViewReconcilable {
     public init() {}
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? { nil }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId { return n }
+        if let old = node { _destroyNodeTree(old) }
+        return _ViewNode(typeId: tid, explicitId: explicitId)
+    }
 }
 
-public struct Divider: View, _ShimRenderable {
+public struct Divider: View, _ShimRenderable, _ViewReconcilable {
     public init() {}
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         let sep = mac_stack_create(0, 0)
         mac_view_set_frame_size(sep, 400, 1)
         return sep
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, n.handle != nil { return n }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = _buildMacView(ctx: ctx)
+        return cur
     }
 }
 
@@ -1963,7 +1988,7 @@ extension ColorPicker where Label == Text {
     }
 }
 
-public struct ProgressView: View, _ShimRenderable {
+public struct ProgressView: View, _ShimRenderable, _ViewReconcilable {
     public let value: Double?
     public init() { self.value = nil }
     public init(value: Double) { self.value = value }
@@ -1971,6 +1996,17 @@ public struct ProgressView: View, _ShimRenderable {
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         return mac_progress_create(value ?? 0.0, value == nil ? 1 : 0)
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle {
+            if let v = value { mac_progress_set_value(h, v) }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = _buildMacView(ctx: ctx)
+        return cur
     }
 }
 
@@ -2202,15 +2238,15 @@ public struct _ModifiedView<Content: View>: View, _ShimRenderable, _ViewReconcil
 
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         if let t = title { ctx.title = t }
-        if let w = minW { ctx.width = w }
-        if let h = minH { ctx.height = h }
+        if let w = minW { ctx.width = max(ctx.width, w) }
+        if let h = minH { ctx.height = max(ctx.height, h) }
         return _renderView(content, ctx: ctx)
     }
 
     public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
         if let t = title { ctx.title = t }
-        if let w = minW { ctx.width = w }
-        if let h = minH { ctx.height = h }
+        if let w = minW { ctx.width = max(ctx.width, w) }
+        if let h = minH { ctx.height = max(ctx.height, h) }
         let tid = ObjectIdentifier(Self.self)
         let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
         let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
