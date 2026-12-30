@@ -1322,7 +1322,7 @@ public protocol _PickerCustomizing {
     func _withPickerStyle(_ style: PickerStyleKind) -> AnyView
 }
 
-public struct Picker<Content: View>: View, _ShimRenderable, _PickerCustomizing {
+public struct Picker<Content: View>: View, _ShimRenderable, _ViewReconcilable, _PickerCustomizing {
     public let title: String
     public let selection: Binding<Int>
     public let content: Content
@@ -1342,7 +1342,7 @@ public struct Picker<Content: View>: View, _ShimRenderable, _PickerCustomizing {
 
     public var body: Never { fatalError() }
 
-    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+    private func _collectSegments(ctx: _BuildContext) -> [String] {
         var segs = title.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
         if segs.count <= 1 {
             ctx.listItems = []
@@ -1354,11 +1354,17 @@ public struct Picker<Content: View>: View, _ShimRenderable, _PickerCustomizing {
             }
             ctx.listItems = nil
         }
+        return segs
+    }
+
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        let segs = _collectSegments(ctx: ctx)
         let cStrings: [UnsafeMutablePointer<CChar>?] = segs.map { strdup($0) }
         var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        let binding = selection
         let box = _IntBox { idx in
-            if selection.wrappedValue != idx {
-                selection.wrappedValue = idx
+            if binding.wrappedValue != idx {
+                binding.wrappedValue = idx
             }
         }
         let ptr = Unmanaged.passUnretained(box).toOpaque()
@@ -1371,6 +1377,42 @@ public struct Picker<Content: View>: View, _ShimRenderable, _PickerCustomizing {
         _bindOwnedBox(handle, box)
         for p in cStrings { free(p) }
         return handle
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = selection
+        if style != .menu, let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _IntBox {
+            box.fn = { idx in
+                if binding.wrappedValue != idx {
+                    binding.wrappedValue = idx
+                }
+            }
+            mac_segmented_set_selected(h, Int32(selection.wrappedValue))
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let segs = _collectSegments(ctx: ctx)
+        let cStrings: [UnsafeMutablePointer<CChar>?] = segs.map { strdup($0) }
+        var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        let box = _IntBox { idx in
+            if binding.wrappedValue != idx {
+                binding.wrappedValue = idx
+            }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let handle = constPtrs.withUnsafeMutableBufferPointer { buf -> MacViewHandle? in
+            if style == .menu {
+                return mac_popup_create(buf.baseAddress, Int32(buf.count), Int32(selection.wrappedValue), _cIntCallback, ptr)
+            }
+            return mac_segmented_create(buf.baseAddress, Int32(buf.count), Int32(selection.wrappedValue), ctx.dark, _cIntCallback, ptr)
+        }
+        _bindOwnedBox(handle, box)
+        for p in cStrings { free(p) }
+        cur.callbackBox = box
+        cur.handle = handle
+        return cur
     }
 }
 
