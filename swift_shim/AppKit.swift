@@ -54,8 +54,16 @@ public struct NSWindowStyleMask: OptionSet {
 
 open class NSResponder {
     open weak var nextResponder: NSResponder?
+    private var _actionMap: [String: (Any?) -> Bool] = [:]
     public init() {}
+    open func registerAction(_ selector: Selector, handler: @escaping (Any?) -> Bool) {
+        _actionMap[selector.name] = handler
+    }
+    open func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        return menuItem.isEnabled
+    }
     open func tryToPerform(_ action: Selector, with object: Any?) -> Bool {
+        if let h = _actionMap[action.name], h(object) { return true }
         if let nr = nextResponder { return nr.tryToPerform(action, with: object) }
         return false
     }
@@ -299,6 +307,21 @@ open class NSControl: NSView {
             cb()
             return true
         }
+        if let act = action {
+            if let r = target as? NSResponder {
+                return r.tryToPerform(act, with: self)
+            }
+            if target == nil {
+                if let kw = NSApplication.shared.keyWindow {
+                    if let fr = kw.firstResponder, fr.tryToPerform(act, with: self) { return true }
+                    if kw.tryToPerform(act, with: self) { return true }
+                }
+                if let mw = NSApplication.shared.mainWindow, mw !== NSApplication.shared.keyWindow {
+                    if mw.tryToPerform(act, with: self) { return true }
+                }
+                return NSApplication.shared.tryToPerform(act, with: self)
+            }
+        }
         return false
     }
 
@@ -312,23 +335,32 @@ public final class NSButton: NSControl {
 
     public convenience init(title: String, target: AnyObject? = nil, action: Selector? = nil) {
         let _ = NSApplication.shared
-        let isPrimary = (title == "New Comparison" || title == "Continue") ? Int32(1) : Int32(0)
-        let h = title.withCString { mac_button_create($0, isPrimary, nil, nil) }
+        weak var weakSelf: NSButton? = nil
+        let b = _CallbackBox {
+            _ = weakSelf?.performClick(nil)
+        }
+        _retainedAppKitBoxes.append(b)
+        let ptr = Unmanaged.passUnretained(b).toOpaque()
+        let h = title.withCString { mac_button_create($0, 0, _cAppKitCallback, ptr) }
         self.init(handle: h!)
+        weakSelf = self
+        self.box = b
         self.target = target
         self.action = action
     }
 
     public convenience init(checkboxWithTitle title: String, target: AnyObject? = nil, action: Selector? = nil) {
-        _ = target; _ = action
         let h = title.withCString { mac_checkbox_create($0, 0, nil, nil) }
         self.init(handle: h!)
+        self.target = target
+        self.action = action
     }
 
     public convenience init(radioButtonWithTitle title: String, target: AnyObject? = nil, action: Selector? = nil) {
-        _ = target; _ = action
         let h = title.withCString { mac_radio_create($0, 0, nil, nil) }
         self.init(handle: h!)
+        self.target = target
+        self.action = action
     }
 
     public convenience init(title: String, primary: Bool = false, onClick: @escaping () -> Void) {
@@ -507,8 +539,16 @@ open class NSWindow: NSResponder {
         mac_window_set_content(handle, root.handle)
     }
 
+    public weak var firstResponder: NSResponder? = nil
+
     public func makeKeyAndOrderFront(_ sender: AnyObject?) {
         _ = sender
+        NSApplication.shared.keyWindow = self
+        if let panel = self as? NSPanel, panel.becomesKeyOnlyIfNeeded {
+            // Utility/floating panel takes key without stealing mainWindow
+        } else {
+            NSApplication.shared.mainWindow = self
+        }
         mac_window_show(handle)
     }
 
@@ -532,6 +572,7 @@ public final class NSMenuItem {
     public let title: String
     public let keyEquivalent: String
     public var submenu: NSMenu?
+    public var isEnabled: Bool = true
     public let action: (() -> Void)?
 
     public init(title: String, keyEquivalent: String = "", action: (() -> Void)? = nil) {
@@ -569,6 +610,8 @@ public final class NSApplication: NSResponder {
         public static let alertThirdButtonReturn = ModalResponse(rawValue: 1002)
     }
     public static let shared = NSApplication()
+    public weak var keyWindow: NSWindow? = nil
+    public weak var mainWindow: NSWindow? = nil
     private var appHandle: MacAppHandle?
     public var mainMenu: NSMenu? {
         didSet {

@@ -807,7 +807,6 @@ public struct Button: View, _ShimRenderable, _ViewReconcilable, _ButtonCustomizi
         let v = label()
         if let t = v as? Text {
             self.title = t.content
-            if t.content == "Apply Settings" { self.btnStyle = .borderedProminent }
         } else {
             self.title = "Action"
         }
@@ -1467,6 +1466,7 @@ public struct SecureField: View, _ShimRenderable, _ViewReconcilable {
         }
         let ptr = Unmanaged.passUnretained(box).toOpaque()
         let tf = placeholder.withCString { mac_textfield_create($0, _cTextCallback, ptr) }
+        mac_textfield_set_masked(tf, 1)
         _bindOwnedBox(tf, box)
         if !text.wrappedValue.isEmpty {
             text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
@@ -1487,6 +1487,7 @@ public struct SecureField: View, _ShimRenderable, _ViewReconcilable {
                     mac_textfield_update(h, ph, tx, _cTextCallback, ptr)
                 }
             }
+            mac_textfield_set_masked(h, 1)
             return n
         }
         if let old = node { _destroyNodeTree(old) }
@@ -1496,6 +1497,7 @@ public struct SecureField: View, _ShimRenderable, _ViewReconcilable {
         }
         let ptr = Unmanaged.passUnretained(box).toOpaque()
         let tf = placeholder.withCString { mac_textfield_create($0, _cTextCallback, ptr) }
+        mac_textfield_set_masked(tf, 1)
         _bindOwnedBox(tf, box)
         if !text.wrappedValue.isEmpty {
             text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
@@ -1506,16 +1508,51 @@ public struct SecureField: View, _ShimRenderable, _ViewReconcilable {
     }
 }
 
-public struct TextEditor: View, _ShimRenderable {
+public struct TextEditor: View, _ShimRenderable, _ViewReconcilable {
     public let text: Binding<String>
     public init(text: Binding<String>) { self.text = text }
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
-        text.wrappedValue.withCString { tv in
+        let binding = text
+        let box = _TextBox { newText in
+            if binding.wrappedValue != newText { binding.wrappedValue = newText }
+        }
+        let tv = text.wrappedValue.withCString { val in
             "Multiline editor...".withCString { ph in
-                mac_textview_create(tv, ph)
+                mac_textview_create(val, ph)
             }
         }
+        _bindOwnedBox(tv, box)
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        mac_textview_set_callback(tv, _cTextCallback, ptr)
+        return tv
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = text
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _TextBox {
+            box.fn = { newText in
+                if binding.wrappedValue != newText { binding.wrappedValue = newText }
+            }
+            text.wrappedValue.withCString { mac_textview_set_text(h, $0) }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _TextBox { newText in
+            if binding.wrappedValue != newText { binding.wrappedValue = newText }
+        }
+        let tv = text.wrappedValue.withCString { val in
+            "Multiline editor...".withCString { ph in
+                mac_textview_create(val, ph)
+            }
+        }
+        _bindOwnedBox(tv, box)
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        mac_textview_set_callback(tv, _cTextCallback, ptr)
+        cur.callbackBox = box
+        cur.handle = tv
+        return cur
     }
 }
 
@@ -1662,7 +1699,7 @@ public struct Stepper: View, _ShimRenderable {
     }
 }
 
-public struct DatePicker: View, _ShimRenderable {
+public struct DatePicker: View, _ShimRenderable, _ViewReconcilable {
     public let title: String
     public let selection: Binding<Date>
     public init(_ title: String, selection: Binding<Date>) {
@@ -1670,7 +1707,49 @@ public struct DatePicker: View, _ShimRenderable {
     }
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
-        mac_datepicker_create()
+        let binding = selection
+        let box = _DoubleBox { epoch in
+            let next = Date(timeIntervalSince1970: epoch)
+            if abs(binding.wrappedValue.timeIntervalSince1970 - epoch) > 0.5 {
+                binding.wrappedValue = next
+            }
+        }
+        let dp = mac_datepicker_create()
+        _bindOwnedBox(dp, box)
+        mac_datepicker_set_epoch(dp, selection.wrappedValue.timeIntervalSince1970)
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        mac_datepicker_set_callback(dp, _cDoubleCallback, ptr)
+        return dp
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = selection
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _DoubleBox {
+            box.fn = { epoch in
+                let next = Date(timeIntervalSince1970: epoch)
+                if abs(binding.wrappedValue.timeIntervalSince1970 - epoch) > 0.5 {
+                    binding.wrappedValue = next
+                }
+            }
+            mac_datepicker_set_epoch(h, selection.wrappedValue.timeIntervalSince1970)
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _DoubleBox { epoch in
+            let next = Date(timeIntervalSince1970: epoch)
+            if abs(binding.wrappedValue.timeIntervalSince1970 - epoch) > 0.5 {
+                binding.wrappedValue = next
+            }
+        }
+        let dp = mac_datepicker_create()
+        _bindOwnedBox(dp, box)
+        mac_datepicker_set_epoch(dp, selection.wrappedValue.timeIntervalSince1970)
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        mac_datepicker_set_callback(dp, _cDoubleCallback, ptr)
+        cur.callbackBox = box
+        cur.handle = dp
+        return cur
     }
 }
 
@@ -1912,9 +1991,8 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
         self.isPopover = isPopover
     }
 
-    private func _syncModal(wasPresented: Bool?, ctx: _BuildContext) {
+    private func _syncModal(wasPresented: Bool?, hostNode: _ViewNode?, ctx: _BuildContext) {
         let presented = isPresented.wrappedValue
-        if let prev = wasPresented, prev == presented { return }
         let dark = ctx.dark
         let w = width
         let h = height
@@ -1922,12 +2000,21 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
         let binding = isPresented
         let modal = modalContent
         let ownerWin = ctx.targetWindow
+        let prevPresent = wasPresented ?? false
+        if wasPresented != nil && prevPresent == presented && !presented { return }
         DispatchQueue.main.async {
             guard let win = ownerWin ?? SwiftUIAppHost._currentWindowHandle(),
                   mac_window_is_alive(win) != 0 else { return }
             if presented {
                 let mCtx = _BuildContext(dark: dark)
-                if let mv = _renderView(modal, ctx: mCtx) {
+                mCtx.targetWindow = win
+                let prevModal = hostNode?.children.dropFirst().first
+                let reconciled = _reconcileView(modal, into: prevModal, explicitId: nil, ctx: mCtx)
+                if let hn = hostNode {
+                    if hn.children.count >= 2 { hn.children[1] = reconciled }
+                    else if hn.children.count == 1 { hn.children.append(reconciled) }
+                }
+                if prevModal == nil, let mv = reconciled.handle {
                     let box = _ModalDismissBox {
                         if binding.wrappedValue {
                             binding.wrappedValue = false
@@ -1941,7 +2028,11 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
                         mac_window_present_sheet(win, mv, w, h, _modalDismissTrampoline, ud)
                     }
                 }
-            } else {
+            } else if prevPresent {
+                // QDialog/sheet owns the Qt widget lifetime on dismiss; detach Swift node without double-destroying Qt view
+                if let hn = hostNode, hn.children.count >= 2 {
+                    hn.children.removeLast()
+                }
                 if pop {
                     mac_window_dismiss_popover(win)
                 } else {
@@ -1953,7 +2044,7 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
 
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         let base = _renderView(content, ctx: ctx)
-        _syncModal(wasPresented: nil, ctx: ctx)
+        _syncModal(wasPresented: nil, hostNode: nil, ctx: ctx)
         return base
     }
 
@@ -1964,9 +2055,10 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
         let wasPresented: Bool? = reusable ? cur.auxFlag : nil
         if !reusable, let old = node { _destroyNodeTree(old) }
         let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
-        _syncModal(wasPresented: wasPresented, ctx: ctx)
+        if cur.children.isEmpty { cur.children = [child] }
+        else { cur.children[0] = child }
+        _syncModal(wasPresented: wasPresented, hostNode: cur, ctx: ctx)
         cur.auxFlag = isPresented.wrappedValue
-        cur.children = [child]
         cur.handle = child.handle
         return cur
     }

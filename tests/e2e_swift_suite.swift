@@ -236,7 +236,45 @@ struct E2ESwiftSuite {
                                                     assert(fcell.title == "Host:" && form.entries.count == 1, "NSForm addEntry failed")
                                                     let panel = NSPanel(contentRect: NSMakeRect(0, 0, 260, 140), styleMask: [.titled], backing: .buffered, defer: false)
                                                     assert(panel.isFloatingPanel == true, "NSPanel default failed")
-                                                    print("[PASS] E2E AppKit NSBezierPath (nonZero/evenOdd/arc/clear) + NSToolbar + @Binding + Legacy Cocoa verified")
+
+                                                    // Key vs Main window + nil-targeted Responder Chain + isEnabled
+                                                    let docWin = NSWindow(contentRect: NSMakeRect(0, 0, 300, 200), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+                                                    docWin.makeKeyAndOrderFront(nil)
+                                                    assert(NSApplication.shared.mainWindow === docWin && NSApplication.shared.keyWindow === docWin, "docWin key/main failed")
+                                                    panel.becomesKeyOnlyIfNeeded = true
+                                                    panel.makeKeyAndOrderFront(nil)
+                                                    assert(NSApplication.shared.keyWindow === panel && NSApplication.shared.mainWindow === docWin, "NSPanel stole mainWindow")
+                                                    var chainFired = false
+                                                    docWin.registerAction(Selector("customCopy:")) { _ in chainFired = true; return true }
+                                                    let nilBtn = NSButton(title: "Copy", target: nil, action: Selector("customCopy:"))
+                                                    nilBtn.performClick(nil)
+                                                    assert(chainFired == true, "nil-targeted responder chain failed")
+                                                    nilBtn.isEnabled = false
+                                                    chainFired = false
+                                                    nilBtn.performClick(nil)
+                                                    assert(chainFired == false, "disabled NSControl still fired")
+
+                                                    // Heterogeneous if/else ViewBuilder + SecureField + TextEditor + DatePicker
+                                                    struct MixedBranchView: View {
+                                                        let flag: Bool
+                                                        @State private var secret = ""
+                                                        @State private var notes = "hello"
+                                                        @State private var when = Date()
+                                                        var body: some View {
+                                                            VStack {
+                                                                if flag {
+                                                                    Text("Branch Text")
+                                                                } else {
+                                                                    Button("Branch Btn") {}
+                                                                }
+                                                                SecureField("Pass", text: $secret)
+                                                                TextEditor(text: $notes)
+                                                                DatePicker("When", selection: $when)
+                                                            }
+                                                        }
+                                                    }
+                                                    _ = _renderView(MixedBranchView(flag: false), ctx: _BuildContext(dark: 0))
+                                                    print("[PASS] E2E AppKit NSBezierPath + NSToolbar + @Binding + Legacy Cocoa + ResponderChain + Controls verified")
                                                     exit(0)
                                                 }
                                             }
