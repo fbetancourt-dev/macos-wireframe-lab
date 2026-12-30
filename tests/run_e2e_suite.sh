@@ -23,7 +23,7 @@ swiftc -g -parse-as-library \
   -I "$MOD_DIR" -I "$SHIM_INC" \
   -Xcc -fmodule-map-file="$SHIM_INC/module.modulemap" \
   -L "$MOD_DIR" -lSwiftUI -lAppKit -lCocoa \
-  -L "$SHIM_LIB" -lMacOSShimQt \
+  -L "$SHIM_LIB" -lMacOSShimQt -lMacOSShimQtTest \
   -Xlinker -rpath -Xlinker "$MOD_DIR" \
   -Xlinker -rpath -Xlinker "$SHIM_LIB" \
   -o "$OUT_DIR/e2e_swift_suite" \
@@ -35,7 +35,7 @@ clang -g -fobjc-arc -fblocks $(gnustep-config --objc-flags) \
   -I"$GNUSTEP_PREFIX/include" -I"$SHIM_INC" \
   "$SCRIPT_DIR/e2e_objc_suite.m" \
   -L"$GNUSTEP_PREFIX/lib" -lgnustep-base -lobjc \
-  -L"$SHIM_LIB" -lMacOSShimQt \
+  -L"$SHIM_LIB" -lMacOSShimQt -lMacOSShimQtTest \
   -Wl,-rpath,"$GNUSTEP_PREFIX/lib" -Wl,-rpath,"$SHIM_LIB" \
   -o "$OUT_DIR/e2e_objc_suite"
 
@@ -49,7 +49,7 @@ swiftc -g -parse-as-library \
   -Xcc -fmodule-map-file="$BRIDGE_DIR/module.modulemap" \
   "$OUT_DIR/MixedObjCBridge.o" "$BRIDGE_DIR/MixedMain.swift" \
   -L "$MOD_DIR" -lSwiftUI -lAppKit -lCocoa \
-  -L "$SHIM_LIB" -lMacOSShimQt \
+  -L "$SHIM_LIB" -lMacOSShimQt -lMacOSShimQtTest \
   -L "$GNUSTEP_PREFIX/lib" -lgnustep-base -lobjc \
   -Xlinker -rpath -Xlinker "$MOD_DIR" \
   -Xlinker -rpath -Xlinker "$SHIM_LIB" \

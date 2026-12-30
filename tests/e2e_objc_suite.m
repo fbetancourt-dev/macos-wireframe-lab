@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include "MacOSShim.h"
+#include "MacOSShimTest.h"
 
 static MacAppHandle g_app = NULL;
 static MacWindowHandle g_win = NULL;

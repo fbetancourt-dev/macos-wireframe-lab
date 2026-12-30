@@ -98,9 +98,7 @@ class TrafficLightButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         cx, cy = self.width() / 2.0, self.height() / 2.0
-        rad = 5.5 + self._hover_t * 1.15
-        if self.isDown():
-            rad -= 0.4
+        rad = 5.6 if self.isDown() else 6.0
         rect = QRectF(cx - rad, cy - rad, rad * 2.0, rad * 2.0)
 
         fill = _lerp_color(self.inactive_color, self.base_color, self.active_mix)
@@ -2085,3 +2083,63 @@ class MacTokenField(QWidget):
             self._lay.addWidget(b)
         self._input.setStyleSheet(f"border: none; background: transparent; color: {'#f5f5f7' if self.dark else '#1d1d1f'}; font-size: 12px; min-width: 70px;")
         self._lay.addWidget(self._input, 1)
+
+
+class MacBezierCanvasWidget(QWidget):
+    """QPainterPath-backed canvas matching AppKit NSBezierPath (windingRule, contains, bounds)."""
+
+    def __init__(self, paths=None, dark: bool = False, parent=None):
+        super().__init__(parent)
+        self.dark = dark
+        self._paths = paths or []
+        self.setMinimumSize(320, 180)
+
+    def set_dark_mode(self, dark: bool) -> None:
+        self.dark = dark
+        self.update()
+
+    @staticmethod
+    def build_qpath(ops: list[dict], even_odd: bool = False) -> QPainterPath:
+        qp = QPainterPath()
+        qp.setFillRule(Qt.FillRule.OddEvenFill if even_odd else Qt.FillRule.WindingFill)
+        for op in ops:
+            k = op.get("op")
+            if k == "move":
+                qp.moveTo(float(op["x"]), float(op["y"]))
+            elif k == "line":
+                qp.lineTo(float(op["x"]), float(op["y"]))
+            elif k == "curve":
+                qp.cubicTo(
+                    float(op["cp1x"]), float(op["cp1y"]),
+                    float(op["cp2x"]), float(op["cp2y"]),
+                    float(op["x"]), float(op["y"]),
+                )
+            elif k == "rect":
+                qp.addRect(float(op["x"]), float(op["y"]), float(op["w"]), float(op["h"]))
+            elif k == "oval":
+                qp.addEllipse(float(op["x"]), float(op["y"]), float(op["w"]), float(op["h"]))
+            elif k == "rounded_rect":
+                qp.addRoundedRect(
+                    float(op["x"]), float(op["y"]),
+                    float(op["w"]), float(op["h"]),
+                    float(op.get("rx", 4.0)), float(op.get("ry", 4.0)),
+                )
+            elif k == "close":
+                qp.closeSubpath()
+        return qp
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            bg = QColor("#181b22") if self.dark else QColor("#ffffff")
+            p.fillRect(self.rect(), bg)
+            for item in self._paths:
+                qp = item.get("qpath")
+                if qp is None:
+                    qp = self.build_qpath(item.get("ops") or [], even_odd=bool(item.get("even_odd", False)))
+                fill_hex = item.get("fill")
+                stroke_hex = item.get("stroke", "#007aff")
+                lw = float(item.get("line_width", 1.5))
+                p.setBrush(QColor(fill_hex) if fill_hex else Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(stroke_hex), lw) if stroke_hex else Qt.PenStyle.NoPen)
+                p.drawPath(qp)

@@ -152,6 +152,20 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
         m.group(1): (m.group(2) == "true")
         for m in re.finditer(r'@State\s+(?:private\s+)?var\s+(\w+)\s*(?::\s*\w+\s*)?=\s*(true|false)', src)
     }
+    for m in re.finditer(r'@State\s+(?:private\s+)?var\s+(\w+)\s*(?::\s*Int\s*)?=\s*(-?\d+)\b', src):
+        state_vars[m.group(1)] = int(m.group(2))
+    for m in re.finditer(r'@State\s+(?:private\s+)?var\s+(\w+)\s*(?::\s*String\s*)?=\s*"([^"]*)"', src):
+        state_vars[m.group(1)] = m.group(2)
+    for m in re.finditer(r'@Observable\b[\s\S]*?(?:class|final\s+class)\s+(\w+)\s*\{([\s\S]*?)\}', src):
+        body_obs = m.group(2)
+        for vm in re.finditer(r'var\s+(\w+)\s*(?::\s*\w+\s*)?=\s*(true|false|-?\d+|"[^"]*")', body_obs):
+            raw_v = vm.group(2)
+            if raw_v in ("true", "false"):
+                state_vars[vm.group(1)] = (raw_v == "true")
+            elif raw_v.startswith('"'):
+                state_vars[vm.group(1)] = raw_v.strip('"')
+            else:
+                state_vars[vm.group(1)] = int(raw_v)
     state_vars.update(color_state_vars)
     if state_vars:
         root_win["state_vars"] = state_vars
@@ -345,6 +359,13 @@ def _parse_swiftui(src: str, path: str) -> Dict[str, Any]:
             if opens > closes:
                 brace_depth += opens - closes
                 stack.append((brace_depth, tbl_node))
+            continue
+
+        m_tcol = re.match(r'^TableColumn\(\s*"([^"]+)"', line)
+        if m_tcol and _current_parent().get("class") == "NSTableView":
+            cols_list = _current_parent().setdefault("columns", [])
+            if m_tcol.group(1) not in cols_list:
+                cols_list.append(m_tcol.group(1))
             continue
 
         if line.startswith("TabView"):

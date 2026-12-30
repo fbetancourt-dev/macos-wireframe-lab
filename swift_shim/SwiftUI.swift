@@ -1,4 +1,5 @@
 @_exported import Foundation
+@_exported import Observation
 import MacOSShimC
 
 public typealias CGFloat = Double
@@ -27,7 +28,7 @@ public struct Font: Sendable {
     public static let caption = Font(style: .caption)
 }
 
-public struct Color: View, _ShimRenderable, Equatable, Sendable {
+public struct Color: View, _ShimRenderable, _ViewReconcilable, Equatable, Sendable {
     public let hex: String
     public var body: Never { fatalError() }
 
@@ -61,6 +62,18 @@ public struct Color: View, _ShimRenderable, Equatable, Sendable {
         return hex.withCString { mac_color_view_create($0) }
     }
 
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle {
+            hex.withCString { mac_color_view_set_color(h, $0) }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = _buildMacView(ctx: ctx)
+        return cur
+    }
+
     public static let blue = Color(hex: "#007aff")
     public static let red = Color(hex: "#ff3b30")
     public static let green = Color(hex: "#34c759")
@@ -79,6 +92,8 @@ public struct Color: View, _ShimRenderable, Equatable, Sendable {
     public static let clear = Color(hex: "#00000000")
 }
 
+@propertyWrapper
+@dynamicMemberLookup
 public struct Binding<Value> {
     private let getter: () -> Value
     private let setter: (Value) -> Void
@@ -86,6 +101,12 @@ public struct Binding<Value> {
     public var wrappedValue: Value {
         get { getter() }
         nonmutating set { setter(newValue) }
+    }
+
+    public var projectedValue: Binding<Value> { self }
+
+    public init(projectedValue: Binding<Value>) {
+        self = projectedValue
     }
 
     public init(get: @escaping () -> Value, set: @escaping (Value) -> Void) {
@@ -96,13 +117,34 @@ public struct Binding<Value> {
     public static func constant(_ value: Value) -> Binding<Value> {
         Binding(get: { value }, set: { _ in })
     }
+
+    public subscript<Subject>(dynamicMember keyPath: WritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        Binding<Subject>(
+            get: { self.wrappedValue[keyPath: keyPath] },
+            set: { newValue in
+                var root = self.wrappedValue
+                root[keyPath: keyPath] = newValue
+                self.setter(root)
+            }
+        )
+    }
+}
+
+private protocol _StateConnectable {
+    func _connect(storage: inout [AnyObject], index: Int)
 }
 
 @propertyWrapper
-public struct State<Value> {
+public struct State<Value>: _StateConnectable {
     private final class Box {
         var value: Value
+        var redirect: Box?
         init(_ value: Value) { self.value = value }
+        func resolved() -> Box {
+            var cur = self
+            while let next = cur.redirect { cur = next }
+            return cur
+        }
     }
     private let box: Box
 
@@ -110,47 +152,133 @@ public struct State<Value> {
         self.box = Box(wrappedValue)
     }
 
+    fileprivate func _connect(storage: inout [AnyObject], index: Int) {
+        if index < storage.count, let existing = storage[index] as? Box {
+            if box !== existing {
+                box.redirect = existing
+            }
+        } else {
+            storage.append(box)
+        }
+    }
+
     public var wrappedValue: Value {
-        get { box.value }
+        get { box.resolved().value }
         nonmutating set {
-            box.value = newValue
+            box.resolved().value = newValue
             SwiftUIAppHost._scheduleRerender()
         }
     }
 
     public var projectedValue: Binding<Value> {
-        Binding(
-            get: { box.value },
+        let rootBox = box
+        return Binding(
+            get: { rootBox.resolved().value },
             set: { newVal in
-                box.value = newVal
+                rootBox.resolved().value = newVal
                 SwiftUIAppHost._scheduleRerender()
             }
         )
     }
 }
 
+public protocol ObservableObject: AnyObject {}
+
+@propertyWrapper
+public struct Published<Value> {
+    private var storage: Value
+    public init(wrappedValue: Value) {
+        self.storage = wrappedValue
+    }
+    public var wrappedValue: Value {
+        get { storage }
+        set {
+            storage = newValue
+            SwiftUIAppHost._scheduleRerender()
+        }
+    }
+}
+
+@propertyWrapper
+public struct StateObject<ObjectType: ObservableObject>: _StateConnectable {
+    private final class Holder {
+        var object: ObjectType?
+        let factory: () -> ObjectType
+        var redirect: Holder?
+        init(_ factory: @escaping () -> ObjectType) { self.factory = factory }
+        func resolvedObject() -> ObjectType {
+            var cur = self
+            while let next = cur.redirect { cur = next }
+            if let obj = cur.object { return obj }
+            let created = cur.factory()
+            cur.object = created
+            return created
+        }
+    }
+    private let holder: Holder
+    public init(wrappedValue thunk: @autoclosure @escaping () -> ObjectType) {
+        self.holder = Holder(thunk)
+    }
+    fileprivate func _connect(storage: inout [AnyObject], index: Int) {
+        if index < storage.count, let existing = storage[index] as? Holder {
+            if holder !== existing {
+                holder.redirect = existing
+            }
+        } else {
+            storage.append(holder)
+        }
+    }
+    public var wrappedValue: ObjectType {
+        holder.resolvedObject()
+    }
+}
+
+@propertyWrapper
+public struct ObservedObject<ObjectType: ObservableObject> {
+    public var wrappedValue: ObjectType
+    public init(wrappedValue: ObjectType) {
+        self.wrappedValue = wrappedValue
+    }
+}
+
+@dynamicMemberLookup
+@propertyWrapper
+public struct Bindable<Value: AnyObject> {
+    public var wrappedValue: Value
+    public init(wrappedValue: Value) { self.wrappedValue = wrappedValue }
+    public init(_ wrappedValue: Value) { self.wrappedValue = wrappedValue }
+    public var projectedValue: Bindable<Value> { self }
+    public subscript<Subject>(dynamicMember keyPath: ReferenceWritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        let obj = wrappedValue
+        return Binding(
+            get: { obj[keyPath: keyPath] },
+            set: { obj[keyPath: keyPath] = $0 }
+        )
+    }
+}
+
 public final class _CallbackBox {
-    public let fn: () -> Void
+    public var fn: () -> Void
     public init(_ fn: @escaping () -> Void) { self.fn = fn }
 }
 
 public final class _BoolBox {
-    public let fn: (Bool) -> Void
+    public var fn: (Bool) -> Void
     public init(_ fn: @escaping (Bool) -> Void) { self.fn = fn }
 }
 
 public final class _DoubleBox {
-    public let fn: (Double) -> Void
+    public var fn: (Double) -> Void
     public init(_ fn: @escaping (Double) -> Void) { self.fn = fn }
 }
 
 public final class _IntBox {
-    public let fn: (Int) -> Void
+    public var fn: (Int) -> Void
     public init(_ fn: @escaping (Int) -> Void) { self.fn = fn }
 }
 
 public final class _TextBox {
-    public let fn: (String) -> Void
+    public var fn: (String) -> Void
     public init(_ fn: @escaping (String) -> Void) { self.fn = fn }
 }
 
@@ -208,6 +336,221 @@ public protocol _ShimRenderable {
     func _buildMacView(ctx: _BuildContext) -> MacViewHandle?
 }
 
+public final class _ViewNode {
+    public let typeId: ObjectIdentifier
+    public var explicitId: AnyHashable?
+    public var handle: MacViewHandle?
+    public var children: [_ViewNode] = []
+    public var stateBoxes: [AnyObject] = []
+    public var callbackBox: AnyObject?
+    public var auxFlag: Bool = false
+    public init(typeId: ObjectIdentifier, explicitId: AnyHashable? = nil) {
+        self.typeId = typeId
+        self.explicitId = explicitId
+    }
+}
+
+public protocol _ViewReconcilable {
+    func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode
+}
+
+public protocol _IdentifiedViewProtocol {
+    var _explicitId: AnyHashable { get }
+    func _reconcileWrapped(into node: _ViewNode?, parentExplicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode
+}
+
+public struct _IdentifiedView<Content: View>: View, _ShimRenderable, _IdentifiedViewProtocol {
+    public let content: Content
+    public let idValue: AnyHashable
+    public var _explicitId: AnyHashable { idValue }
+    public var body: Never { fatalError() }
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        _renderView(content, ctx: ctx)
+    }
+    public func _reconcileWrapped(into node: _ViewNode?, parentExplicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let effectiveId: AnyHashable = parentExplicitId != nil ? AnyHashable([parentExplicitId!, idValue]) : idValue
+        return _reconcileView(content, into: node, explicitId: effectiveId, ctx: ctx)
+    }
+}
+
+extension View {
+    public func id<ID: Hashable>(_ id: ID) -> _IdentifiedView<Self> {
+        _IdentifiedView(content: self, idValue: AnyHashable(id))
+    }
+}
+
+public enum _ConditionalBranch: Hashable {
+    case first
+    case second
+}
+
+public struct _ConditionalView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
+    public let content: Content
+    public let branch: _ConditionalBranch
+    public var body: Never { fatalError() }
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        _renderView(content, ctx: ctx)
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let isFirst = (branch == .first)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId && node!.auxFlag == isFirst)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.auxFlag = isFirst
+        let childNode = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        cur.children = [childNode]
+        cur.handle = childNode.handle
+        return cur
+    }
+}
+
+public struct ForEach<Data: RandomAccessCollection, ID: Hashable, Content: View>: View, _ShimRenderable {
+    public let data: Data
+    public let idKeyPath: KeyPath<Data.Element, ID>
+    public let content: (Data.Element) -> Content
+
+    public init(_ data: Data, id: KeyPath<Data.Element, ID>, @ViewBuilder content: @escaping (Data.Element) -> Content) {
+        self.data = data
+        self.idKeyPath = id
+        self.content = content
+    }
+
+    public var body: Never { fatalError() }
+
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        let st = mac_stack_create(1, 8)
+        for item in data {
+            let v = content(item).id(item[keyPath: idKeyPath])
+            if let h = v._buildMacView(ctx: ctx) {
+                mac_stack_add_view(st, h, 0, 1)
+            }
+        }
+        return st
+    }
+
+    public func _itemViews() -> [AnyView] {
+        data.map { item in
+            AnyView(content(item).id(item[keyPath: idKeyPath]))
+        }
+    }
+}
+
+extension ForEach where Data.Element: Identifiable, ID == Data.Element.ID {
+    public init(_ data: Data, @ViewBuilder content: @escaping (Data.Element) -> Content) {
+        self.init(data, id: \.id, content: content)
+    }
+}
+
+private protocol _ForEachChildrenProtocol {
+    func _forEachViews() -> [AnyView]
+}
+
+extension ForEach: _ForEachChildrenProtocol {
+    fileprivate func _forEachViews() -> [AnyView] { _itemViews() }
+}
+
+private func _destroyNodeTree(_ node: _ViewNode) {
+    if let h = node.handle {
+        mac_view_destroy(h)
+        node.handle = nil
+    } else {
+        for ch in node.children {
+            _destroyNodeTree(ch)
+        }
+    }
+    node.children.removeAll()
+}
+
+private func _connectStates<V>(of view: V, node: _ViewNode) {
+    let m = Mirror(reflecting: view)
+    var idx = 0
+    for ch in m.children {
+        if let sc = ch.value as? _StateConnectable {
+            sc._connect(storage: &node.stateBoxes, index: idx)
+            idx += 1
+        }
+    }
+}
+
+public func _reconcileView<V: View>(_ view: V, into node: _ViewNode?, explicitId: AnyHashable? = nil, ctx: _BuildContext) -> _ViewNode {
+    if let idView = view as? _IdentifiedViewProtocol {
+        return idView._reconcileWrapped(into: node, parentExplicitId: explicitId, ctx: ctx)
+    }
+    if let rec = view as? _ViewReconcilable {
+        return rec._reconcile(into: node, explicitId: explicitId, ctx: ctx)
+    }
+    if let r = view as? _ShimRenderable {
+        let tid = ObjectIdentifier(V.self)
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = r._buildMacView(ctx: ctx)
+        return cur
+    }
+    let tid = ObjectIdentifier(V.self)
+    let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+    let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+    _connectStates(of: view, node: cur)
+    let bodyView = withObservationTracking {
+        view.body
+    } onChange: {
+        SwiftUIAppHost._scheduleRerender()
+    }
+    let bodyNode = _reconcileView(bodyView, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+    if !reusable, let old = node { _destroyNodeTree(old) }
+    cur.children = [bodyNode]
+    cur.handle = bodyNode.handle
+    return cur
+}
+
+private func _reconcileChildren(
+    _ views: [AnyView],
+    against oldChildren: [_ViewNode],
+    ctx: _BuildContext
+) -> (newNodes: [_ViewNode], structureChanged: Bool) {
+    var used = [Bool](repeating: false, count: oldChildren.count)
+    var newNodes: [_ViewNode] = []
+    newNodes.reserveCapacity(views.count)
+
+    // Pre-scan old nodes by explicitId or structural index
+    var oldByExplicit: [AnyHashable: Int] = [:]
+    for (idx, old) in oldChildren.enumerated() {
+        if let eid = old.explicitId, oldByExplicit[eid] == nil {
+            oldByExplicit[eid] = idx
+        }
+    }
+
+    var structureChanged = (views.count != oldChildren.count)
+    for (i, v) in views.enumerated() {
+        var matchedIdx: Int? = nil
+        if let eid = v.explicitId, let idx = oldByExplicit[eid], !used[idx] {
+            matchedIdx = idx
+        } else if i < oldChildren.count, !used[i], oldChildren[i].explicitId == nil {
+            matchedIdx = i
+        }
+        let oldNode = matchedIdx.map { oldChildren[$0] }
+        if let m = matchedIdx {
+            used[m] = true
+            if m != i { structureChanged = true }
+        } else {
+            structureChanged = true
+        }
+        let oldHandle = oldNode?.handle
+        let nextNode = v._reconcile(into: oldNode, explicitId: v.explicitId, ctx: ctx)
+        if oldNode != nil, nextNode.handle != oldHandle {
+            structureChanged = true
+        }
+        newNodes.append(nextNode)
+    }
+
+    for (idx, old) in oldChildren.enumerated() where !used[idx] {
+        _destroyNodeTree(old)
+        structureChanged = true
+    }
+
+    return (newNodes, structureChanged)
+}
+
 public final class _BuildContext {
     public var title: String = "SwiftUI Window"
     public var width: Int32 = 800
@@ -235,9 +578,11 @@ public struct EmptyView: View, _ShimRenderable {
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? { nil }
 }
 
-public struct AnyView: View, _ShimRenderable {
+public struct AnyView: View, _ShimRenderable, _ViewReconcilable {
     private let builder: (_BuildContext) -> MacViewHandle?
+    private let reconciler: (_ViewNode?, AnyHashable?, _BuildContext) -> _ViewNode
     public let tabTitle: String?
+    public let explicitId: AnyHashable?
 
     public init<V: View>(_ view: V) {
         if let tab = view as? _TabItemProtocol {
@@ -245,15 +590,26 @@ public struct AnyView: View, _ShimRenderable {
         } else {
             self.tabTitle = nil
         }
+        if let idView = view as? _IdentifiedViewProtocol {
+            self.explicitId = idView._explicitId
+        } else {
+            self.explicitId = nil
+        }
         self.builder = { ctx in _renderView(view, ctx: ctx) }
+        self.reconciler = { node, eid, ctx in _reconcileView(view, into: node, explicitId: eid, ctx: ctx) }
     }
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         builder(ctx)
     }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        // When `view` is already `_IdentifiedViewProtocol`, do not pass `self.explicitId` back down as `parentExplicitId`
+        let passDownId: AnyHashable? = (self.explicitId != nil && explicitId == self.explicitId) ? nil : explicitId
+        return reconciler(node, passDownId, ctx)
+    }
 }
 
-public struct _GroupView: View, _ShimRenderable {
+public struct _GroupView: View, _ShimRenderable, _ViewReconcilable {
     public let children: [AnyView]
     public init(_ children: [AnyView]) { self.children = children }
     public var body: Never { fatalError() }
@@ -265,6 +621,24 @@ public struct _GroupView: View, _ShimRenderable {
             }
         }
         return stack
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId && node!.handle != nil)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        let stack = reusable ? cur.handle! : mac_stack_create(1, 8)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let flat = _expandForEach(children)
+        let res = _reconcileChildren(flat, against: reusable ? cur.children : [], ctx: ctx)
+        if !reusable || res.structureChanged {
+            if reusable { mac_stack_detach_all(stack) }
+            for n in res.newNodes {
+                if let h = n.handle { mac_stack_add_view(stack, h, 0, 1) }
+            }
+        }
+        cur.handle = stack
+        cur.children = res.newNodes
+        return cur
     }
     public func _children() -> [AnyView] { children }
 }
@@ -287,12 +661,12 @@ public struct ViewBuilder {
         return AnyView(EmptyView())
     }
 
-    public static func buildEither<Component: View>(first component: Component) -> AnyView {
-        AnyView(component)
+    public static func buildEither<Component: View>(first component: Component) -> _ConditionalView<Component> {
+        _ConditionalView(content: component, branch: .first)
     }
 
-    public static func buildEither<Component: View>(second component: Component) -> AnyView {
-        AnyView(component)
+    public static func buildEither<Component: View>(second component: Component) -> _ConditionalView<Component> {
+        _ConditionalView(content: component, branch: .second)
     }
 
     public static func buildArray(_ components: [any View]) -> _GroupView {
@@ -313,12 +687,29 @@ public func _renderView<V: View>(_ view: V, ctx: _BuildContext) -> MacViewHandle
     return _renderView(view.body, ctx: ctx)
 }
 
+private func _expandForEach(_ views: [AnyView]) -> [AnyView] {
+    var out: [AnyView] = []
+    for v in views {
+        out.append(v)
+    }
+    return out
+}
+
 public func _extractChildren<V: View>(_ view: V) -> [AnyView] {
-    if let g = view as? _GroupView { return g._children() }
+    if let g = view as? _GroupView {
+        var flat: [AnyView] = []
+        for ch in g._children() {
+            flat.append(ch)
+        }
+        return flat
+    }
+    if let fe = view as? _ForEachChildrenProtocol {
+        return fe._forEachViews()
+    }
     return [AnyView(view)]
 }
 
-public struct Text: View, _ShimRenderable {
+public struct Text: View, _ShimRenderable, _ViewReconcilable {
     public let content: String
     public var fontStyle: Font = .body
 
@@ -342,6 +733,23 @@ public struct Text: View, _ShimRenderable {
         return content.withCString { cstr in
             mac_label_create(cstr, fontStyle.style.cStyle, ctx.dark)
         }
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if ctx.listItems != nil {
+            ctx.listItems?.append(content)
+            if let old = node { _destroyNodeTree(old) }
+            return _ViewNode(typeId: tid, explicitId: explicitId)
+        }
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle {
+            content.withCString { mac_label_set_text(h, $0) }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        cur.handle = _buildMacView(ctx: ctx)
+        return cur
     }
 }
 
@@ -380,7 +788,7 @@ public protocol _ButtonCustomizing {
     func _withShortcut(_ key: String) -> AnyView
 }
 
-public struct Button: View, _ShimRenderable, _ButtonCustomizing {
+public struct Button: View, _ShimRenderable, _ViewReconcilable, _ButtonCustomizing {
     public let title: String
     public let action: () -> Void
     public var btnStyle: ButtonStyleKind = .automatic
@@ -443,6 +851,39 @@ public struct Button: View, _ShimRenderable, _ButtonCustomizing {
         _bindOwnedBox(vh, box)
         return vh
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if ctx.menuButtons != nil {
+            ctx.menuButtons?.append((title, keyEquivalent, action))
+            if let old = node { _destroyNodeTree(old) }
+            return _ViewNode(typeId: tid, explicitId: explicitId)
+        }
+        let styleCode: Int32
+        if isDestructive { styleCode = 2 }
+        else if btnStyle == .borderedProminent { styleCode = 1 }
+        else if btnStyle == .borderless { styleCode = 3 }
+        else { styleCode = 0 }
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _CallbackBox {
+            box.fn = action
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            title.withCString { cstr in
+                mac_button_update(h, cstr, styleCode, isDisabled ? 0 : 1, _cCallback, ptr)
+            }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _CallbackBox(action)
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let vh = title.withCString { cstr in
+            mac_button_create_styled(cstr, styleCode, isDisabled ? 0 : 1, _cCallback, ptr)
+        }
+        _bindOwnedBox(vh, box)
+        cur.callbackBox = box
+        cur.handle = vh
+        return cur
+    }
 }
 
 public struct Image: View, _ShimRenderable {
@@ -486,7 +927,7 @@ public struct Divider: View, _ShimRenderable {
     }
 }
 
-public struct VStack<Content: View>: View, _ShimRenderable {
+public struct VStack<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let spacing: Int32
     public let content: Content
 
@@ -508,9 +949,30 @@ public struct VStack<Content: View>: View, _ShimRenderable {
         mac_stack_add_spacer(st)
         return st
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId && node!.handle != nil)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        let st = reusable ? cur.handle! : mac_stack_create(1, spacing)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let childrenViews = _extractChildren(content)
+        let res = _reconcileChildren(childrenViews, against: reusable ? cur.children : [], ctx: ctx)
+        if !reusable || res.structureChanged {
+            if reusable { mac_stack_detach_all(st) }
+            mac_stack_add_spacer(st)
+            for n in res.newNodes {
+                if let h = n.handle { mac_stack_add_view(st, h, 0, 1) }
+            }
+            mac_stack_add_spacer(st)
+        }
+        cur.handle = st
+        cur.children = res.newNodes
+        return cur
+    }
 }
 
-public struct HStack<Content: View>: View, _ShimRenderable {
+public struct HStack<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let spacing: Int32
     public let content: Content
 
@@ -530,9 +992,28 @@ public struct HStack<Content: View>: View, _ShimRenderable {
         }
         return st
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId && node!.handle != nil)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        let st = reusable ? cur.handle! : mac_stack_create(0, spacing)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let childrenViews = _extractChildren(content)
+        let res = _reconcileChildren(childrenViews, against: reusable ? cur.children : [], ctx: ctx)
+        if !reusable || res.structureChanged {
+            if reusable { mac_stack_detach_all(st) }
+            for n in res.newNodes {
+                if let h = n.handle { mac_stack_add_view(st, h, 0, 1) }
+            }
+        }
+        cur.handle = st
+        cur.children = res.newNodes
+        return cur
+    }
 }
 
-public struct ScrollView<Content: View>: View, _ShimRenderable {
+public struct ScrollView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public init(@ViewBuilder content: () -> Content) {
         self.content = content()
@@ -541,9 +1022,33 @@ public struct ScrollView<Content: View>: View, _ShimRenderable {
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         mac_scrollview_create(_renderView(content, ctx: ctx))
     }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, n.handle != nil {
+            let oldChild = n.children.first
+            let oldHandle = oldChild?.handle
+            let nextChild = _reconcileView(content, into: oldChild, explicitId: nil, ctx: ctx)
+            if nextChild.handle == oldHandle {
+                n.children = [nextChild]
+                return n
+            }
+            // Root widget of scroll content changed: rebuild scrollview wrapper
+            _destroyNodeTree(n)
+            let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+            cur.children = [nextChild]
+            cur.handle = mac_scrollview_create(nextChild.handle)
+            return cur
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let childNode = _reconcileView(content, into: nil, explicitId: nil, ctx: ctx)
+        cur.children = [childNode]
+        cur.handle = mac_scrollview_create(childNode.handle)
+        return cur
+    }
 }
 
-public struct GroupBox<Content: View>: View, _ShimRenderable {
+public struct GroupBox<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let title: String
     public let content: Content
 
@@ -562,6 +1067,25 @@ public struct GroupBox<Content: View>: View, _ShimRenderable {
             }
         }
         return box
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId && node!.handle != nil)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = reusable ? cur.handle! : title.withCString { mac_box_create($0, ctx.dark) }
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let childrenViews = _extractChildren(content)
+        let res = _reconcileChildren(childrenViews, against: reusable ? cur.children : [], ctx: ctx)
+        if !reusable || res.structureChanged {
+            if reusable { mac_stack_detach_all(box) }
+            for n in res.newNodes {
+                if let h = n.handle { mac_box_add_view(box, h) }
+            }
+        }
+        cur.handle = box
+        cur.children = res.newNodes
+        return cur
     }
 }
 
@@ -585,33 +1109,192 @@ public struct TabView<Content: View>: View, _ShimRenderable {
     }
 }
 
-public struct List<Content: View>: View, _ShimRenderable {
+public struct List<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
+    private let _rowExtractor: (() -> [(id: String, label: String)])?
+    private let _selectedId: (() -> String?)?
+    private let _onSelectIndex: ((Int) -> Void)?
 
     public init(@ViewBuilder content: () -> Content) {
         self.content = content()
+        self._rowExtractor = nil
+        self._selectedId = nil
+        self._onSelectIndex = nil
+    }
+
+    private init(
+        content: Content,
+        rowExtractor: @escaping () -> [(id: String, label: String)],
+        selectedId: (() -> String?)?,
+        onSelectIndex: ((Int) -> Void)?
+    ) {
+        self.content = content
+        self._rowExtractor = rowExtractor
+        self._selectedId = selectedId
+        self._onSelectIndex = onSelectIndex
     }
 
     public var body: Never { fatalError() }
 
+    private func _collectRows(ctx: _BuildContext) -> [(id: String, label: String)] {
+        if let ext = _rowExtractor {
+            return ext()
+        }
+        var out: [(id: String, label: String)] = []
+        let children = _extractChildren(content)
+        for (idx, ch) in children.enumerated() {
+            var texts: [String] = []
+            _collectTexts(ch, into: &texts)
+            if texts.isEmpty {
+                ctx.listItems = []
+                _ = ch._buildMacView(ctx: ctx)
+                texts = ctx.listItems ?? []
+                ctx.listItems = nil
+            }
+            let rid = ch.explicitId.map { String(describing: $0) } ?? String(idx)
+            for (subIdx, t) in texts.enumerated() {
+                let finalId = texts.count == 1 ? rid : "\(rid):\(subIdx)"
+                out.append((finalId, t))
+            }
+        }
+        return out
+    }
+
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         let sidebar = mac_glass_sidebar_create(ctx.dark)
-        ctx.listItems = []
-        for ch in _extractChildren(content) {
-            _ = ch._buildMacView(ctx: ctx)
-        }
-        let labels = ctx.listItems ?? []
-        ctx.listItems = nil
-        let cStrings: [UnsafeMutablePointer<CChar>?] = labels.map { strdup($0) }
-        var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
-        let outline = constPtrs.withUnsafeMutableBufferPointer { buf -> MacViewHandle? in
-            return mac_outline_create(buf.baseAddress, Int32(buf.count), nil, nil)
-        }
-        for p in cStrings { free(p) }
+        let rows = _collectRows(ctx: ctx)
+        let box = _IntBox { idx in _onSelectIndex?(idx) }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let cLabels: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.label) }
+        let cIds: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.id) }
+        var pLabels: [UnsafePointer<CChar>?] = cLabels.map { UnsafePointer($0) }
+        var pIds: [UnsafePointer<CChar>?] = cIds.map { UnsafePointer($0) }
+        let outline = mac_outline_create(nil, 0, nil, nil)
         if let o = outline {
+            _bindOwnedBox(o, box)
+            let selStr = _selectedId?()
+            pLabels.withUnsafeMutableBufferPointer { lb in
+                pIds.withUnsafeMutableBufferPointer { ib in
+                    if let selStr = selStr {
+                        selStr.withCString { sp in
+                            mac_outline_update_rows(o, lb.baseAddress, ib.baseAddress, Int32(rows.count), sp, _cIntCallback, ptr)
+                        }
+                    } else {
+                        mac_outline_update_rows(o, lb.baseAddress, ib.baseAddress, Int32(rows.count), nil, _cIntCallback, ptr)
+                    }
+                }
+            }
             mac_glass_sidebar_add_view(sidebar, o, 1)
         }
+        for p in cLabels { free(p) }
+        for p in cIds { free(p) }
         return sidebar
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let rows = _collectRows(ctx: ctx)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, n.handle != nil,
+           let outline = n.children.first?.handle, let box = n.callbackBox as? _IntBox {
+            box.fn = { idx in _onSelectIndex?(idx) }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            let cLabels: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.label) }
+            let cIds: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.id) }
+            var pLabels: [UnsafePointer<CChar>?] = cLabels.map { UnsafePointer($0) }
+            var pIds: [UnsafePointer<CChar>?] = cIds.map { UnsafePointer($0) }
+            let selStr = _selectedId?()
+            pLabels.withUnsafeMutableBufferPointer { lb in
+                pIds.withUnsafeMutableBufferPointer { ib in
+                    if let selStr = selStr {
+                        selStr.withCString { sp in
+                            mac_outline_update_rows(outline, lb.baseAddress, ib.baseAddress, Int32(rows.count), sp, _cIntCallback, ptr)
+                        }
+                    } else {
+                        mac_outline_update_rows(outline, lb.baseAddress, ib.baseAddress, Int32(rows.count), nil, _cIntCallback, ptr)
+                    }
+                }
+            }
+            for p in cLabels { free(p) }
+            for p in cIds { free(p) }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let sidebar = mac_glass_sidebar_create(ctx.dark)
+        let box = _IntBox { idx in _onSelectIndex?(idx) }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let outline = mac_outline_create(nil, 0, nil, nil)
+        let outlineNode = _ViewNode(typeId: ObjectIdentifier(List.self), explicitId: nil)
+        outlineNode.handle = outline
+        if let o = outline {
+            _bindOwnedBox(o, box)
+            let cLabels: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.label) }
+            let cIds: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.id) }
+            var pLabels: [UnsafePointer<CChar>?] = cLabels.map { UnsafePointer($0) }
+            var pIds: [UnsafePointer<CChar>?] = cIds.map { UnsafePointer($0) }
+            let selStr = _selectedId?()
+            pLabels.withUnsafeMutableBufferPointer { lb in
+                pIds.withUnsafeMutableBufferPointer { ib in
+                    if let selStr = selStr {
+                        selStr.withCString { sp in
+                            mac_outline_update_rows(o, lb.baseAddress, ib.baseAddress, Int32(rows.count), sp, _cIntCallback, ptr)
+                        }
+                    } else {
+                        mac_outline_update_rows(o, lb.baseAddress, ib.baseAddress, Int32(rows.count), nil, _cIntCallback, ptr)
+                    }
+                }
+            }
+            for p in cLabels { free(p) }
+            for p in cIds { free(p) }
+            mac_glass_sidebar_add_view(sidebar, o, 1)
+        }
+        cur.callbackBox = box
+        cur.children = [outlineNode]
+        cur.handle = sidebar
+        return cur
+    }
+}
+
+extension List where Content == EmptyView {
+    public init<Data: RandomAccessCollection, ID: Hashable, RowContent: View>(
+        _ data: Data,
+        id: KeyPath<Data.Element, ID>,
+        selection: Binding<ID?>? = nil,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) {
+        let items = Array(data)
+        self.init(
+            content: EmptyView(),
+            rowExtractor: {
+                items.map { item in
+                    var texts: [String] = []
+                    _collectTexts(rowContent(item), into: &texts)
+                    let label = texts.isEmpty ? String(describing: item[keyPath: id]) : texts.joined(separator: " — ")
+                    return (String(describing: item[keyPath: id]), label)
+                }
+            },
+            selectedId: selection.map { sel in
+                { sel.wrappedValue.map { String(describing: $0) } }
+            },
+            onSelectIndex: selection.map { sel in
+                { idx in
+                    if idx >= 0 && idx < items.count {
+                        let nextId = items[idx][keyPath: id]
+                        if sel.wrappedValue != nextId {
+                            sel.wrappedValue = nextId
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    public init<Data: RandomAccessCollection, RowContent: View>(
+        _ data: Data,
+        selection: Binding<Data.Element.ID?>? = nil,
+        @ViewBuilder rowContent: @escaping (Data.Element) -> RowContent
+    ) where Data.Element: Identifiable {
+        self.init(data, id: \.id, selection: selection, rowContent: rowContent)
     }
 }
 
@@ -715,7 +1398,7 @@ public struct NavigationSplitView<Sidebar: View, Detail: View>: View, _ShimRende
     }
 }
 
-public struct TextField: View, _ShimRenderable {
+public struct TextField: View, _ShimRenderable, _ViewReconcilable {
     public let placeholder: String
     public let text: Binding<String>
     public init(_ placeholder: String, text: Binding<String>) {
@@ -735,10 +1418,41 @@ public struct TextField: View, _ShimRenderable {
             text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
         }
         return tf
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = text
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _TextBox {
+            box.fn = { newText in
+                if binding.wrappedValue != newText { binding.wrappedValue = newText }
+            }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            placeholder.withCString { ph in
+                text.wrappedValue.withCString { tx in
+                    mac_textfield_update(h, ph, tx, _cTextCallback, ptr)
+                }
+            }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _TextBox { newText in
+            if binding.wrappedValue != newText { binding.wrappedValue = newText }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let tf = placeholder.withCString { mac_textfield_create($0, _cTextCallback, ptr) }
+        _bindOwnedBox(tf, box)
+        if !text.wrappedValue.isEmpty {
+            text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
+        }
+        cur.callbackBox = box
+        cur.handle = tf
+        return cur
     }
 }
 
-public struct SecureField: View, _ShimRenderable {
+public struct SecureField: View, _ShimRenderable, _ViewReconcilable {
     public let placeholder: String
     public let text: Binding<String>
     public init(_ placeholder: String, text: Binding<String>) {
@@ -758,6 +1472,37 @@ public struct SecureField: View, _ShimRenderable {
             text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
         }
         return tf
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = text
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _TextBox {
+            box.fn = { newText in
+                if binding.wrappedValue != newText { binding.wrappedValue = newText }
+            }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            placeholder.withCString { ph in
+                text.wrappedValue.withCString { tx in
+                    mac_textfield_update(h, ph, tx, _cTextCallback, ptr)
+                }
+            }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _TextBox { newText in
+            if binding.wrappedValue != newText { binding.wrappedValue = newText }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let tf = placeholder.withCString { mac_textfield_create($0, _cTextCallback, ptr) }
+        _bindOwnedBox(tf, box)
+        if !text.wrappedValue.isEmpty {
+            text.wrappedValue.withCString { mac_textfield_set_text(tf, $0) }
+        }
+        cur.callbackBox = box
+        cur.handle = tf
+        return cur
     }
 }
 
@@ -774,7 +1519,7 @@ public struct TextEditor: View, _ShimRenderable {
     }
 }
 
-public struct Toggle: View, _ShimRenderable {
+public struct Toggle: View, _ShimRenderable, _ViewReconcilable {
     public let title: String
     public let isOn: Binding<Bool>
 
@@ -798,9 +1543,37 @@ public struct Toggle: View, _ShimRenderable {
         _bindOwnedBox(vh, box)
         return vh
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = isOn
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _BoolBox {
+            box.fn = { on in
+                if binding.wrappedValue != on { binding.wrappedValue = on }
+            }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            title.withCString { cstr in
+                mac_checkbox_update(h, cstr, binding.wrappedValue ? 1 : 0, _cBoolCallback, ptr)
+            }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _BoolBox { on in
+            if binding.wrappedValue != on { binding.wrappedValue = on }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let vh = title.withCString { cstr in
+            mac_checkbox_create(cstr, binding.wrappedValue ? 1 : 0, _cBoolCallback, ptr)
+        }
+        _bindOwnedBox(vh, box)
+        cur.callbackBox = box
+        cur.handle = vh
+        return cur
+    }
 }
 
-public struct Slider: View, _ShimRenderable {
+public struct Slider: View, _ShimRenderable, _ViewReconcilable {
     public let value: Binding<Double>
     public let bounds: ClosedRange<Double>
 
@@ -821,6 +1594,30 @@ public struct Slider: View, _ShimRenderable {
         let vh = mac_slider_create(bounds.lowerBound, bounds.upperBound, value.wrappedValue, _cDoubleCallback, ptr)
         _bindOwnedBox(vh, box)
         return vh
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let binding = value
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let h = n.handle, let box = n.callbackBox as? _DoubleBox {
+            box.fn = { v in
+                if binding.wrappedValue != v { binding.wrappedValue = v }
+            }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            mac_slider_update(h, bounds.lowerBound, bounds.upperBound, binding.wrappedValue, _cDoubleCallback, ptr)
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let box = _DoubleBox { v in
+            if binding.wrappedValue != v { binding.wrappedValue = v }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let vh = mac_slider_create(bounds.lowerBound, bounds.upperBound, binding.wrappedValue, _cDoubleCallback, ptr)
+        _bindOwnedBox(vh, box)
+        cur.callbackBox = box
+        cur.handle = vh
+        return cur
     }
 }
 
@@ -908,7 +1705,7 @@ public struct Environment<Value> {
     }
 }
 
-public struct ColorPicker<Label: View>: View, _ShimRenderable {
+public struct ColorPicker<Label: View>: View, _ShimRenderable, _ViewReconcilable {
     public let label: Label
     public let selection: Binding<Color>
     public let supportsOpacity: Bool
@@ -967,6 +1764,74 @@ public struct ColorPicker<Label: View>: View, _ShimRenderable {
         }
         return row
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let styleCode: Int32
+        switch wellStyle {
+        case .compact: styleCode = 0
+        case .expanded: styleCode = 1
+        case .minimal: styleCode = 2
+        }
+        let binding = selection
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, n.handle != nil,
+           n.children.count == 2, let box = n.callbackBox as? _TextBox {
+            let lblNode = _reconcileView(label, into: n.children[0], explicitId: nil, ctx: ctx)
+            n.children[0] = lblNode
+            _ = ctx.colorPickerSeq
+            ctx.colorPickerSeq += 1
+            box.fn = { newHex in
+                if binding.wrappedValue.hex.lowercased() != newHex.lowercased() {
+                    binding.wrappedValue = Color(hex: newHex)
+                }
+            }
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            if let well = n.children[1].handle {
+                selection.wrappedValue.hex.withCString { cstr in
+                    mac_colorwell_update(well, cstr, supportsOpacity ? 1 : 0, styleCode, _cTextCallback, ptr)
+                }
+            }
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let row = mac_stack_create(0, 10)
+        mac_view_set_full_width(row, 1)
+        mac_view_set_frame_size(row, 0, 30)
+        let lblNode = _reconcileView(label, into: nil, explicitId: nil, ctx: ctx)
+        if let lblView = lblNode.handle {
+            mac_stack_add_view(row, lblView, 0, 0)
+        }
+        if let sp = _renderView(Spacer(), ctx: ctx) {
+            mac_stack_add_view(row, sp, 1, 0)
+        }
+        let box = _TextBox { newHex in
+            if binding.wrappedValue.hex.lowercased() != newHex.lowercased() {
+                binding.wrappedValue = Color(hex: newHex)
+            }
+        }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        let pickerKey = ctx.colorPickerSeq
+        ctx.colorPickerSeq += 1
+        let winId = ctx.targetWindow.map { UInt(bitPattern: $0) } ?? 0
+        let compositeKey = "\(winId):\(pickerKey)"
+        let well = selection.wrappedValue.hex.withCString { cstr in
+            mac_colorwell_create_ex(cstr, supportsOpacity ? 1 : 0, styleCode, _cTextCallback, ptr)
+        }
+        _bindOwnedBox(well, box)
+        let wellNode = _ViewNode(typeId: ObjectIdentifier(ColorPicker.self), explicitId: nil)
+        wellNode.handle = well
+        if let well = well {
+            compositeKey.withCString { kPtr in
+                mac_colorwell_set_key_str(well, kPtr)
+            }
+            mac_stack_add_view(row, well, 0, 2)
+        }
+        cur.callbackBox = box
+        cur.children = [lblNode, wellNode]
+        cur.handle = row
+        return cur
+    }
 }
 
 extension ColorPicker where Label == Text {
@@ -988,7 +1853,7 @@ public struct ProgressView: View, _ShimRenderable {
     }
 }
 
-public struct _OnAppearView<Content: View>: View, _ShimRenderable {
+public struct _OnAppearView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public let action: () -> Void
     public var body: Never { fatalError() }
@@ -997,6 +1862,19 @@ public struct _OnAppearView<Content: View>: View, _ShimRenderable {
             action()
         }
         return _renderView(content, ctx: ctx)
+    }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        if !reusable {
+            if let old = node { _destroyNodeTree(old) }
+            if !ctx.isRerender { action() }
+        }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
     }
 }
 
@@ -1016,7 +1894,7 @@ private func _modalDismissTrampoline(_ ud: UnsafeMutableRawPointer?) {
     }
 }
 
-public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _ShimRenderable {
+public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public let isPresented: Binding<Bool>
     public let modalContent: ModalContent
@@ -1034,9 +1912,9 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
         self.isPopover = isPopover
     }
 
-    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
-        let base = _renderView(content, ctx: ctx)
+    private func _syncModal(wasPresented: Bool?, ctx: _BuildContext) {
         let presented = isPresented.wrappedValue
+        if let prev = wasPresented, prev == presented { return }
         let dark = ctx.dark
         let w = width
         let h = height
@@ -1071,7 +1949,26 @@ public struct _ModalPresentationView<Content: View, ModalContent: View>: View, _
                 }
             }
         }
+    }
+
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        let base = _renderView(content, ctx: ctx)
+        _syncModal(wasPresented: nil, ctx: ctx)
         return base
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        let wasPresented: Bool? = reusable ? cur.auxFlag : nil
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        _syncModal(wasPresented: wasPresented, ctx: ctx)
+        cur.auxFlag = isPresented.wrappedValue
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
     }
 }
 
@@ -1080,15 +1977,14 @@ public enum _FileImporterError: Error, LocalizedError {
     public var errorDescription: String? { "User cancelled file selection" }
 }
 
-public struct _FileImporterView<Content: View>: View, _ShimRenderable {
+public struct _FileImporterView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public let isPresented: Binding<Bool>
     public let allowedContentTypes: [String]
     public let onCompletion: (Result<URL, Error>) -> Void
     public var body: Never { fatalError() }
 
-    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
-        let base = _renderView(content, ctx: ctx)
+    private func _triggerIfNeeded(ctx: _BuildContext) {
         if isPresented.wrappedValue {
             let binding = isPresented
             let completion = onCompletion
@@ -1115,7 +2011,27 @@ public struct _FileImporterView<Content: View>: View, _ShimRenderable {
                 }
             }
         }
+    }
+
+    public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
+        let base = _renderView(content, ctx: ctx)
+        _triggerIfNeeded(ctx: ctx)
         return base
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        if !cur.auxFlag && isPresented.wrappedValue {
+            _triggerIfNeeded(ctx: ctx)
+        }
+        cur.auxFlag = isPresented.wrappedValue
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
     }
 }
 
@@ -1123,16 +2039,26 @@ public protocol _TabItemProtocol {
     var _tabTitle: String? { get }
 }
 
-public struct _TabItemView<Content: View>: View, _ShimRenderable, _TabItemProtocol {
+public struct _TabItemView<Content: View>: View, _ShimRenderable, _ViewReconcilable, _TabItemProtocol {
     public let content: Content
     public let _tabTitle: String?
     public var body: Never { fatalError() }
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
         _renderView(content, ctx: ctx)
     }
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
+    }
 }
 
-public struct _ModifiedView<Content: View>: View, _ShimRenderable {
+public struct _ModifiedView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public let title: String?
     public let minW: Int32?
@@ -1146,24 +2072,186 @@ public struct _ModifiedView<Content: View>: View, _ShimRenderable {
         if let h = minH { ctx.height = h }
         return _renderView(content, ctx: ctx)
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        if let t = title { ctx.title = t }
+        if let w = minW { ctx.width = w }
+        if let h = minH { ctx.height = h }
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
+    }
 }
 
-public struct Table<Content: View>: View, _ShimRenderable {
+public struct TableColumn<RowValue> {
+    public let title: String
+    public let valueExtractor: (RowValue) -> String
+
+    public init(_ title: String, value keyPath: KeyPath<RowValue, String>) {
+        self.title = title
+        self.valueExtractor = { $0[keyPath: keyPath] }
+    }
+
+    public init<V: View>(_ title: String, @ViewBuilder content: @escaping (RowValue) -> V) {
+        self.title = title
+        self.valueExtractor = { row in
+            var texts: [String] = []
+            _collectTexts(content(row), into: &texts)
+            return texts.joined(separator: " ")
+        }
+    }
+}
+
+@resultBuilder
+public struct TableColumnBuilder<RowValue> {
+    public static func buildBlock(_ cols: TableColumn<RowValue>...) -> [TableColumn<RowValue>] {
+        cols
+    }
+}
+
+public struct Table<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let title: String
     public let content: Content
+    private let _columnTitles: [String]
+    private let _rowsExtractor: (() -> [(id: String, cells: [String])])?
+    private let _selectedId: (() -> String?)?
+    private let _onSelectIndex: ((Int) -> Void)?
+
     public init(_ title: String, @ViewBuilder content: () -> Content) {
-        self.title = title; self.content = content()
+        self.title = title
+        self.content = content()
+        self._columnTitles = [title]
+        self._rowsExtractor = nil
+        self._selectedId = nil
+        self._onSelectIndex = nil
     }
+
+    private init(
+        title: String,
+        columnTitles: [String],
+        rowsExtractor: @escaping () -> [(id: String, cells: [String])],
+        selectedId: (() -> String?)?,
+        onSelectIndex: ((Int) -> Void)?
+    ) where Content == EmptyView {
+        self.title = title
+        self.content = EmptyView()
+        self._columnTitles = columnTitles
+        self._rowsExtractor = rowsExtractor
+        self._selectedId = selectedId
+        self._onSelectIndex = onSelectIndex
+    }
+
     public var body: Never { fatalError() }
+
+    private func _syncTable(_ tbl: MacViewHandle, box: _IntBox) {
+        box.fn = { idx in _onSelectIndex?(idx) }
+        let ptr = Unmanaged.passUnretained(box).toOpaque()
+        mac_table_set_selection_callback(tbl, _cIntCallback, ptr)
+        guard let ext = _rowsExtractor else { return }
+        let rows = ext()
+        let colCount = _columnTitles.count
+        let cRowIds: [UnsafeMutablePointer<CChar>?] = rows.map { strdup($0.id) }
+        var pRowIds: [UnsafePointer<CChar>?] = cRowIds.map { UnsafePointer($0) }
+        var cCells: [UnsafeMutablePointer<CChar>?] = []
+        cCells.reserveCapacity(rows.count * colCount)
+        for r in rows {
+            for c in 0..<colCount {
+                let text = c < r.cells.count ? r.cells[c] : ""
+                cCells.append(strdup(text))
+            }
+        }
+        var pCells: [UnsafePointer<CChar>?] = cCells.map { UnsafePointer($0) }
+        let selStr = _selectedId?()
+        pRowIds.withUnsafeMutableBufferPointer { rb in
+            pCells.withUnsafeMutableBufferPointer { cb in
+                if let selStr = selStr {
+                    selStr.withCString { sp in
+                        mac_table_sync_rows(tbl, rb.baseAddress, cb.baseAddress, Int32(rows.count), Int32(colCount), sp)
+                    }
+                } else {
+                    mac_table_sync_rows(tbl, rb.baseAddress, cb.baseAddress, Int32(rows.count), Int32(colCount), nil)
+                }
+            }
+        }
+        for p in cRowIds { free(p) }
+        for p in cCells { free(p) }
+    }
+
     public func _buildMacView(ctx: _BuildContext) -> MacViewHandle? {
-        let cols = [title]
-        let cStrings: [UnsafeMutablePointer<CChar>?] = cols.map { strdup($0) }
+        let cStrings: [UnsafeMutablePointer<CChar>?] = _columnTitles.map { strdup($0) }
         var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
         let tbl = constPtrs.withUnsafeMutableBufferPointer { buf in
             mac_table_create(buf.baseAddress, Int32(buf.count))
         }
         for p in cStrings { free(p) }
+        if let tbl = tbl {
+            let box = _IntBox { idx in _onSelectIndex?(idx) }
+            _bindOwnedBox(tbl, box)
+            _syncTable(tbl, box: box)
+        }
         return tbl
+    }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        let tid = ObjectIdentifier(Self.self)
+        if let n = node, n.typeId == tid, n.explicitId == explicitId, let tbl = n.handle, let box = n.callbackBox as? _IntBox {
+            _syncTable(tbl, box: box)
+            return n
+        }
+        if let old = node { _destroyNodeTree(old) }
+        let cur = _ViewNode(typeId: tid, explicitId: explicitId)
+        let cStrings: [UnsafeMutablePointer<CChar>?] = _columnTitles.map { strdup($0) }
+        var constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        let tbl = constPtrs.withUnsafeMutableBufferPointer { buf in
+            mac_table_create(buf.baseAddress, Int32(buf.count))
+        }
+        for p in cStrings { free(p) }
+        if let tbl = tbl {
+            let box = _IntBox { idx in _onSelectIndex?(idx) }
+            _bindOwnedBox(tbl, box)
+            _syncTable(tbl, box: box)
+            cur.callbackBox = box
+            cur.handle = tbl
+        }
+        return cur
+    }
+}
+
+extension Table where Content == EmptyView {
+    public init<Data: RandomAccessCollection>(
+        _ data: Data,
+        selection: Binding<Data.Element.ID?>? = nil,
+        @TableColumnBuilder<Data.Element> columns: () -> [TableColumn<Data.Element>]
+    ) where Data.Element: Identifiable {
+        let items = Array(data)
+        let cols = columns()
+        self.init(
+            title: cols.first?.title ?? "Table",
+            columnTitles: cols.map { $0.title },
+            rowsExtractor: {
+                items.map { item in
+                    (String(describing: item.id), cols.map { $0.valueExtractor(item) })
+                }
+            },
+            selectedId: selection.map { sel in
+                { sel.wrappedValue.map { String(describing: $0) } }
+            },
+            onSelectIndex: selection.map { sel in
+                { idx in
+                    if idx >= 0 && idx < items.count {
+                        let nextId = items[idx].id
+                        if sel.wrappedValue != nextId {
+                            sel.wrappedValue = nextId
+                        }
+                    }
+                }
+            }
+        )
     }
 }
 
@@ -1342,7 +2430,7 @@ public extension View {
     }
 }
 
-public struct _PreferredColorSchemeView<Content: View>: View, _ShimRenderable {
+public struct _PreferredColorSchemeView<Content: View>: View, _ShimRenderable, _ViewReconcilable {
     public let content: Content
     public let colorScheme: ColorScheme?
     public var body: Never { fatalError() }
@@ -1354,6 +2442,21 @@ public struct _PreferredColorSchemeView<Content: View>: View, _ShimRenderable {
         }
         return _renderView(content, ctx: ctx)
     }
+
+    public func _reconcile(into node: _ViewNode?, explicitId: AnyHashable?, ctx: _BuildContext) -> _ViewNode {
+        if let cs = colorScheme {
+            ctx.dark = (cs == .dark) ? 1 : 0
+            _EnvHolder.current.colorScheme = cs
+        }
+        let tid = ObjectIdentifier(Self.self)
+        let reusable = (node != nil && node!.typeId == tid && node!.explicitId == explicitId)
+        let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
+        if !reusable, let old = node { _destroyNodeTree(old) }
+        let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
+        cur.children = [child]
+        cur.handle = child.handle
+        return cur
+    }
 }
 
 private func _pumpSwiftRunLoop(_ ud: UnsafeMutableRawPointer?) {
@@ -1363,10 +2466,12 @@ private func _pumpSwiftRunLoop(_ ud: UnsafeMutableRawPointer?) {
 
 private final class _WindowSlot {
     let handle: MacWindowHandle
-    let renderFn: () -> MacViewHandle?
-    init(handle: MacWindowHandle, renderFn: @escaping () -> MacViewHandle?) {
+    var rootNode: _ViewNode?
+    let reconcileFn: (_ViewNode?, _BuildContext) -> _ViewNode
+    init(handle: MacWindowHandle, rootNode: _ViewNode?, reconcileFn: @escaping (_ViewNode?, _BuildContext) -> _ViewNode) {
         self.handle = handle
-        self.renderFn = renderFn
+        self.rootNode = rootNode
+        self.reconcileFn = reconcileFn
     }
 }
 
@@ -1422,7 +2527,13 @@ public final class SwiftUIAppHost {
                 _keyWindowId = _windows.keys.first
             }
             for (_, slot) in _windows {
-                if let newRoot = slot.renderFn() {
+                let rCtx = _BuildContext(dark: 0)
+                rCtx.isRerender = true
+                rCtx.targetWindow = slot.handle
+                let oldHandle = slot.rootNode?.handle
+                let nextNode = slot.reconcileFn(slot.rootNode, rCtx)
+                slot.rootNode = nextNode
+                if let newRoot = nextNode.handle, newRoot != oldHandle {
                     mac_window_set_content(slot.handle, newRoot)
                 }
             }
@@ -1433,20 +2544,18 @@ public final class SwiftUIAppHost {
     public static func openWindow<V: View>(_ root: V, dark: Bool = false) -> MacWindowHandle? {
         guard let app = _ensureApp() else { return nil }
         let ctx = _BuildContext(dark: dark ? 1 : 0)
-        let rootHandle = _renderView(root, ctx: ctx)
+        let rootNode = _reconcileView(root, into: nil, explicitId: nil, ctx: ctx)
         guard let win = ctx.title.withCString({ cstr in
             mac_window_create(cstr, ctx.width, ctx.height, ctx.dark)
         }) else { return nil }
         let key = UInt(bitPattern: win)
-        let slot = _WindowSlot(handle: win) {
-            let rCtx = _BuildContext(dark: dark ? 1 : 0)
-            rCtx.isRerender = true
-            rCtx.targetWindow = win
-            return _renderView(root, ctx: rCtx)
+        let slot = _WindowSlot(handle: win, rootNode: rootNode) { prev, rCtx in
+            rCtx.dark = dark ? 1 : 0
+            return _reconcileView(root, into: prev, explicitId: nil, ctx: rCtx)
         }
         _windows[key] = slot
         _keyWindowId = key
-        if let rh = rootHandle {
+        if let rh = rootNode.handle {
             mac_window_set_content(win, rh)
         }
         if let mm = ctx.mainMenu {

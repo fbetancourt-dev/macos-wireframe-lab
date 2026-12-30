@@ -9,6 +9,25 @@ public struct Selector: ExpressibleByStringLiteral {
     public init(stringLiteral value: String) { self.name = value }
 }
 
+public struct NSPoint: Equatable, Sendable {
+    public var x: CGFloat
+    public var y: CGFloat
+    public init(x: CGFloat = 0, y: CGFloat = 0) {
+        self.x = x; self.y = y
+    }
+}
+
+public struct NSSize: Equatable, Sendable {
+    public var width: CGFloat
+    public var height: CGFloat
+    public init(width: CGFloat = 0, height: CGFloat = 0) {
+        self.width = width; self.height = height
+    }
+}
+
+public func NSMakePoint(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: y) }
+public func NSMakeSize(_ w: CGFloat, _ h: CGFloat) -> NSSize { NSSize(width: w, height: h) }
+
 public struct NSRect {
     public var x: CGFloat
     public var y: CGFloat
@@ -428,7 +447,29 @@ public final class NSWindow: NSResponder {
             title.withCString { mac_window_set_title(handle, $0) }
         }
     }
+    public enum ToolbarStyle: Int32, Sendable {
+        case automatic = 0
+        case expanded = 1
+        case preference = 2
+        case unified = 3
+        case unifiedCompact = 4
+    }
+
     public var titlebarAppearsTransparent: Bool = false
+    public var toolbarStyle: ToolbarStyle = .automatic {
+        didSet {
+            toolbar?._attach(to: handle, expanded: toolbarStyle == .expanded)
+        }
+    }
+    public var toolbar: NSToolbar? {
+        didSet {
+            if let tb = toolbar {
+                tb._attach(to: handle, expanded: toolbarStyle == .expanded)
+            } else {
+                mac_window_set_toolbar(handle, nil)
+            }
+        }
+    }
 
     public init(contentRect: NSRect, styleMask: NSWindowStyleMask, backing: NSBackingStoreType, defer flag: Bool) {
         _ = styleMask; _ = backing; _ = flag
@@ -672,5 +713,249 @@ public final class NSAlert {
             }
         }
         return NSApplication.ModalResponse(rawValue: Int(rc))
+    }
+}
+
+// MARK: - NSToolbar
+
+public struct NSToolbarItemIdentifier: Hashable, RawRepresentable, ExpressibleByStringLiteral, Sendable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+    public init(stringLiteral value: String) { self.rawValue = value }
+
+    public static let space = NSToolbarItemIdentifier("NSToolbarSpaceItem")
+    public static let flexibleSpace = NSToolbarItemIdentifier("NSToolbarFlexibleSpaceItem")
+    public static let separator = NSToolbarItemIdentifier("NSToolbarSeparatorItem")
+}
+
+private final class _ToolbarCallbackBox {
+    let fn: () -> Void
+    init(_ fn: @escaping () -> Void) { self.fn = fn }
+}
+
+private func _toolbarCallbackTrampoline(_ ud: UnsafeMutableRawPointer?) {
+    guard let ud = ud else { return }
+    Unmanaged<_ToolbarCallbackBox>.fromOpaque(ud).takeUnretainedValue().fn()
+}
+
+public final class NSToolbarItem {
+    public let itemIdentifier: NSToolbarItemIdentifier
+    public var label: String = ""
+    public var paletteLabel: String = ""
+    public var toolTip: String? = nil
+    public var symbolName: String? = nil
+    public var isEnabled: Bool = true
+    public var view: NSView? = nil
+    public var onAction: (() -> Void)? = nil
+
+    public init(itemIdentifier: NSToolbarItemIdentifier) {
+        self.itemIdentifier = itemIdentifier
+    }
+}
+
+public protocol NSToolbarDelegate: AnyObject {
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItemIdentifier]
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItemIdentifier]
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItemIdentifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem?
+}
+
+public final class NSToolbar {
+    public enum DisplayMode: Int, Sendable {
+        case `default` = 0
+        case iconAndLabel = 1
+        case iconOnly = 2
+        case labelOnly = 3
+    }
+
+    public let identifier: String
+    public weak var delegate: NSToolbarDelegate?
+    public var displayMode: DisplayMode = .iconAndLabel
+    public var allowsUserCustomization: Bool = false
+    public private(set) var items: [NSToolbarItem] = []
+    private var retainedBoxes: [_ToolbarCallbackBox] = []
+    private weak var attachedWindowHandle: AnyObject?
+
+    public init(identifier: String) {
+        self.identifier = identifier
+    }
+
+    public func insertItem(withItemIdentifier itemIdentifier: NSToolbarItemIdentifier, at index: Int) {
+        let item: NSToolbarItem
+        if let d = delegate, let built = d.toolbar(self, itemForItemIdentifier: itemIdentifier, willBeInsertedIntoToolbar: true) {
+            item = built
+        } else {
+            item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            item.label = itemIdentifier.rawValue
+        }
+        let clamped = max(0, min(index, items.count))
+        items.insert(item, at: clamped)
+    }
+
+    public func removeItem(at index: Int) {
+        guard index >= 0 && index < items.count else { return }
+        items.remove(at: index)
+    }
+
+    fileprivate func _attach(to windowHandle: MacWindowHandle, expanded: Bool = false) {
+        if items.isEmpty, let d = delegate {
+            for ident in d.toolbarDefaultItemIdentifiers(self) {
+                if let built = d.toolbar(self, itemForItemIdentifier: ident, willBeInsertedIntoToolbar: true) {
+                    items.append(built)
+                } else if ident == .flexibleSpace || ident == .separator || ident == .space {
+                    items.append(NSToolbarItem(itemIdentifier: ident))
+                }
+            }
+        }
+        retainedBoxes.removeAll()
+        guard let tb = identifier.withCString({ mac_toolbar_create($0) }) else { return }
+        mac_toolbar_set_display_mode(tb, Int32(displayMode.rawValue))
+        for item in items {
+            if item.itemIdentifier == .flexibleSpace || item.itemIdentifier == .space {
+                mac_toolbar_add_flexible_space(tb)
+            } else if item.itemIdentifier == .separator {
+                mac_toolbar_add_separator(tb)
+            } else if let customView = item.view {
+                item.itemIdentifier.rawValue.withCString { idPtr in
+                    mac_toolbar_add_view_item(tb, idPtr, customView.handle)
+                    mac_toolbar_set_item_enabled(tb, idPtr, item.isEnabled ? 1 : 0)
+                    if let tip = item.toolTip {
+                        tip.withCString { mac_toolbar_set_item_tooltip(tb, idPtr, $0) }
+                    }
+                }
+            } else {
+                var ptr: UnsafeMutableRawPointer? = nil
+                if let action = item.onAction {
+                    let box = _ToolbarCallbackBox(action)
+                    retainedBoxes.append(box)
+                    ptr = Unmanaged.passUnretained(box).toOpaque()
+                }
+                let sym = item.symbolName ?? ""
+                item.itemIdentifier.rawValue.withCString { idPtr in
+                    item.label.withCString { lblPtr in
+                        sym.withCString { symPtr in
+                            if ptr != nil {
+                                mac_toolbar_add_item(tb, idPtr, lblPtr, symPtr, _toolbarCallbackTrampoline, ptr)
+                            } else {
+                                mac_toolbar_add_item(tb, idPtr, lblPtr, symPtr, nil, nil)
+                            }
+                        }
+                    }
+                    mac_toolbar_set_item_enabled(tb, idPtr, item.isEnabled ? 1 : 0)
+                    if let tip = item.toolTip {
+                        tip.withCString { mac_toolbar_set_item_tooltip(tb, idPtr, $0) }
+                    }
+                }
+            }
+        }
+        mac_window_set_toolbar_style(windowHandle, tb, expanded ? 1 : 0)
+    }
+}
+
+// MARK: - NSBezierPath
+
+public final class NSBezierPath {
+    public enum WindingRule: Int32, Sendable {
+        case nonZero = 0
+        case evenOdd = 1
+    }
+
+    public let handle: MacBezierPathHandle
+    public var lineWidth: CGFloat = 1.0
+    public var windingRule: WindingRule = .nonZero {
+        didSet {
+            mac_bezier_set_winding_rule(handle, windingRule.rawValue)
+        }
+    }
+
+    public init() {
+        self.handle = mac_bezier_create()
+    }
+
+    public convenience init(rect: NSRect) {
+        self.init()
+        appendRect(rect)
+    }
+
+    public convenience init(ovalIn rect: NSRect) {
+        self.init()
+        appendOval(in: rect)
+    }
+
+    public convenience init(roundedRect rect: NSRect, xRadius: CGFloat, yRadius: CGFloat) {
+        self.init()
+        appendRoundedRect(rect, xRadius: xRadius, yRadius: yRadius)
+    }
+
+    deinit {
+        mac_bezier_destroy(handle)
+    }
+
+    public func move(to point: NSPoint) {
+        mac_bezier_move_to(handle, point.x, point.y)
+    }
+
+    public func line(to point: NSPoint) {
+        mac_bezier_line_to(handle, point.x, point.y)
+    }
+
+    public func curve(to endPoint: NSPoint, controlPoint1: NSPoint, controlPoint2: NSPoint) {
+        mac_bezier_curve_to(handle, controlPoint1.x, controlPoint1.y, controlPoint2.x, controlPoint2.y, endPoint.x, endPoint.y)
+    }
+
+    public func quadCurve(to endPoint: NSPoint, controlPoint: NSPoint) {
+        mac_bezier_quad_to(handle, controlPoint.x, controlPoint.y, endPoint.x, endPoint.y)
+    }
+
+    public func close() {
+        mac_bezier_close(handle)
+    }
+
+    public func appendRect(_ rect: NSRect) {
+        mac_bezier_append_rect(handle, rect.x, rect.y, rect.width, rect.height)
+    }
+
+    public func appendOval(in rect: NSRect) {
+        mac_bezier_append_oval(handle, rect.x, rect.y, rect.width, rect.height)
+    }
+
+    public func appendRoundedRect(_ rect: NSRect, xRadius: CGFloat, yRadius: CGFloat) {
+        mac_bezier_append_rounded_rect(handle, rect.x, rect.y, rect.width, rect.height, xRadius, yRadius)
+    }
+
+    public func append(_ path: NSBezierPath) {
+        mac_bezier_append_path(handle, path.handle)
+    }
+
+    public func appendArc(withCenter center: NSPoint, radius: CGFloat, startAngle: CGFloat, endAngle: CGFloat, clockwise: Bool = false) {
+        mac_bezier_append_arc(handle, center.x, center.y, radius, startAngle, endAngle, clockwise ? 1 : 0)
+    }
+
+    public func removeAllPoints() {
+        mac_bezier_remove_all_points(handle)
+    }
+
+    public var isEmpty: Bool {
+        mac_bezier_is_empty(handle) == 1
+    }
+
+    public var currentPoint: NSPoint {
+        var x = 0.0, y = 0.0
+        mac_bezier_current_point(handle, &x, &y)
+        return NSPoint(x: x, y: y)
+    }
+
+    public func contains(_ point: NSPoint) -> Bool {
+        mac_bezier_contains(handle, point.x, point.y) == 1
+    }
+
+    public var bounds: NSRect {
+        var x = 0.0, y = 0.0, w = 0.0, h = 0.0
+        mac_bezier_bounds(handle, &x, &y, &w, &h)
+        return NSRect(x: x, y: y, width: w, height: h)
+    }
+
+    public var elementCount: Int {
+        Int(mac_bezier_element_count(handle))
     }
 }

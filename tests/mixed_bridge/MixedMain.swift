@@ -1,6 +1,7 @@
 import Foundation
 import Dispatch
 import MacOSShimC
+import MacOSShimTestC
 import SwiftUI
 import MixedObjCBridge
 

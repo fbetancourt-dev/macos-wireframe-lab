@@ -61,6 +61,7 @@ def launch_executable_window(source_path: str, out_png: str = None, theme: str =
         QLabel,
         QLineEdit,
         QListWidget,
+        QListWidgetItem,
         QMenuBar,
         QMessageBox,
         QPlainTextEdit,
@@ -585,9 +586,10 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
             tlbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             self._tlbl = tlbl
             tlay.addWidget(tlbl, 1)
-            # Spacer / Toolbar items on the right of titlebar
+            # Spacer / Toolbar items (Apple HIG: unified in titlebar by default, or expanded below titlebar)
             tb_items = root_node.get("toolbar_items") or []
-            if tb_items:
+            tb_style = str(root_node.get("toolbar_style") or "unified").lower()
+            if tb_items and tb_style != "expanded":
                 tb_box = QWidget(tbar)
                 tb_lay = QHBoxLayout(tb_box)
                 tb_lay.setContentsMargins(0, 0, 0, 0)
@@ -606,6 +608,18 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                 right_pad.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
                 tlay.addWidget(right_pad)
             s_lay.addWidget(tbar)
+            if tb_items and tb_style == "expanded":
+                exp_tb = QFrame(shell)
+                exp_lay = QHBoxLayout(exp_tb)
+                exp_lay.setContentsMargins(12, 4, 12, 4)
+                exp_lay.setSpacing(6)
+                for tb_lbl in tb_items:
+                    tbtn = QPushButton(tb_lbl)
+                    tbtn.setStyleSheet("QPushButton { padding: 3px 10px; font-size: 12px; border-radius: 6px; }")
+                    tbtn.clicked.connect(lambda _c=False, tl=tb_lbl: emit_log(f"NSToolbarItem [{tl}] clicked"))
+                    exp_lay.addWidget(tbtn)
+                exp_lay.addStretch(1)
+                s_lay.addWidget(exp_tb)
 
             # Optional macOS Menu Bar (NSMenu / CommandMenu -> GNOME Global Menu DBus, QMenuBar fallback)
             self._menu_actions = {}
@@ -866,10 +880,45 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     hdr.setStretchLastSection(True)
                     hdr.setSectionResizeMode(QHeaderView.ResizeMode.Stretch if len(cols) <= 4 else QHeaderView.ResizeMode.Interactive)
                     for r, row_map in enumerate(sample_bank):
+                        rid = str(row_map.get("id") or f"row_{r}")
                         for c, cname in enumerate(cols):
                             val_txt = row_map.get(cname, f"{cname} #{r + 1}")
-                            tw.setItem(r, c, QTableWidgetItem(val_txt))
+                            it = QTableWidgetItem(val_txt)
+                            if c == 0:
+                                it.setData(Qt.ItemDataRole.UserRole, rid)
+                            tw.setItem(r, c, it)
                     tw.setSortingEnabled(True)
+                    def _sync_table_rows(row_ids: list[str], rows_data: list[list[str]], selected_id: str | None = None, _tw=tw):
+                        saved_scroll = _tw.verticalScrollBar().value() if _tw.verticalScrollBar() else 0
+                        target_id = selected_id
+                        if not target_id and _tw.currentRow() >= 0 and _tw.item(_tw.currentRow(), 0):
+                            target_id = _tw.item(_tw.currentRow(), 0).data(Qt.ItemDataRole.UserRole)
+                        _tw.blockSignals(True)
+                        _tw.setSortingEnabled(False)
+                        _tw.setRowCount(len(rows_data))
+                        match_r = -1
+                        for r_idx, r_cells in enumerate(rows_data):
+                            rid = row_ids[r_idx] if r_idx < len(row_ids) else str(r_idx)
+                            for c_idx in range(min(len(r_cells), _tw.columnCount())):
+                                it = _tw.item(r_idx, c_idx)
+                                if it is None:
+                                    it = QTableWidgetItem(str(r_cells[c_idx]))
+                                    _tw.setItem(r_idx, c_idx, it)
+                                elif it.text() != str(r_cells[c_idx]):
+                                    it.setText(str(r_cells[c_idx]))
+                                if c_idx == 0:
+                                    it.setData(Qt.ItemDataRole.UserRole, rid)
+                            if target_id and rid == target_id:
+                                match_r = r_idx
+                        if match_r >= 0:
+                            _tw.selectRow(match_r)
+                        else:
+                            _tw.clearSelection()
+                        _tw.setSortingEnabled(True)
+                        _tw.blockSignals(False)
+                        if _tw.verticalScrollBar():
+                            _tw.verticalScrollBar().setValue(saved_scroll)
+                    tw.setProperty("sync_table_rows", _sync_table_rows)
                     hdr.sortIndicatorChanged.connect(
                         lambda col_i, order, c_list=cols: emit_log(
                             f"NSTableView sorted by '{c_list[col_i] if col_i < len(c_list) else col_i}' ({'Asc' if order == Qt.SortOrder.AscendingOrder else 'Desc'})"
@@ -889,8 +938,34 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
                     items = [c.get("text") for c in kids if c.get("text")]
                     if not items:
                         items = ["Overview", "Inspector", "Assets"]
-                    lw.addItems(items)
+                    for idx, lbl_txt in enumerate(items):
+                        it = QListWidgetItem(lbl_txt)
+                        it.setData(Qt.ItemDataRole.UserRole, str(idx))
+                        lw.addItem(it)
                     lw.setCurrentRow(0)
+                    def _sync_outline_rows(new_items: list[str], row_ids: list[str] | None = None, selected_id: str | None = None, _lw=lw):
+                        saved_scroll = _lw.verticalScrollBar().value() if _lw.verticalScrollBar() else 0
+                        target_id = selected_id
+                        if not target_id and _lw.currentItem():
+                            target_id = _lw.currentItem().data(Qt.ItemDataRole.UserRole)
+                        _lw.blockSignals(True)
+                        _lw.clear()
+                        match_r = -1
+                        for i_idx, lbl_txt in enumerate(new_items):
+                            rid = row_ids[i_idx] if row_ids and i_idx < len(row_ids) else str(i_idx)
+                            it = QListWidgetItem(lbl_txt)
+                            it.setData(Qt.ItemDataRole.UserRole, rid)
+                            _lw.addItem(it)
+                            if target_id and rid == target_id:
+                                match_r = i_idx
+                        if match_r >= 0:
+                            _lw.setCurrentRow(match_r)
+                        elif _lw.count() > 0:
+                            _lw.setCurrentRow(0)
+                        _lw.blockSignals(False)
+                        if _lw.verticalScrollBar():
+                            _lw.verticalScrollBar().setValue(saved_scroll)
+                    lw.setProperty("sync_outline_rows", _sync_outline_rows)
                     lw.currentTextChanged.connect(lambda t: emit_log(f"OutlineView selection changed -> {t!r}"))
                     return _attach_overlay_scroll(lw)
 
@@ -955,6 +1030,10 @@ QAbstractScrollArea::corner, QTableCornerButton::section {{ background: transpar
 
                 if cls == "MacChartView":
                     return MacChartView(bars=node.get("chart_bars"), dark=self._dark)
+
+                if cls == "MacBezierCanvasView":
+                    from macos_chrome import MacBezierCanvasWidget
+                    return MacBezierCanvasWidget(paths=node.get("bezier_paths"), dark=self._dark)
 
                 if cls == "NSLevelIndicator":
                     li = MacLevelIndicator(

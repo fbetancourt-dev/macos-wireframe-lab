@@ -76,7 +76,7 @@ Aquí se muestran las diferencias propias de cada lenguaje/paradigma (incluyendo
 | **Carga de `.nib` / `.xib` compilados (`NSNib`)** | ✅ Nativo | ✅ Nativo | N/A | ✅ | Integrado directo en `macos_runtime_runner.py` vía `re_kit.nib_renderer` |
 | **Auto Layout programático (`NSLayoutConstraint.activate` / VFL)** | ✅ (`constraintsWithVisualFormat:` / Anchors) | ✅ Anchors | N/A | ✅ | Anchors Swift y VFL ObjC parseados y resueltos en geometría del canvas |
 | **Declarativo reactivo (`var body: some View`, `VStack`, `NavigationSplitView`)** | N/A | N/A | ✅ Nativo | ✅ | Exclusivo de SwiftUI (ObjC no tiene SwiftUI) |
-| **Estado reactivo (`@State`, `@Binding`, `ForEach`, `if/else` en vistas)** | N/A | N/A | ✅ Nativo | 🟡 | `@State` booleano, `if`/`else if`/`else` y `ForEach` estático; falta `@Binding` general |
+| **Estado reactivo (`@State`, `@Binding`, `ForEach`, `if/else` en vistas)** | N/A | N/A | ✅ Nativo | ✅ | `@State`, `@Binding` (`@propertyWrapper` + `@dynamicMemberLookup`), `if`/`else` y `ForEach` |
 | **Modificadores encadenados (`.font`, `.frame`, `.tabItem`, `.pickerStyle`, `.badge`)** | N/A | N/A | ✅ Nativo | ✅ | Soportado en patrones de 1 línea y línea siguiente (`.frame` ajusta mínimo en runtime y `.badge` superpone píldora `#ff3b30`) |
 | **`ZStack` (Superposición en eje Z)** | N/A | N/A | ✅ Nativo | ✅ | Mapeado a `NSZStackView` usando `QGridLayout` en `(0, 0)` con alineación centrada |
 | **SF Symbols (`Image(systemName:)`)** | N/A | N/A | ✅ Nativo | ✅ | Diccionario de glifos SF Symbols en tarjeta macOS con tooltip del símbolo |
@@ -118,7 +118,7 @@ Todas las capturas de Linux se generan automáticamente en `out/crops/` mediante
 
 | Control / Componente macOS | Equivalente planeado en Ubuntu (PySide6 / Qt6) | Estado |
 | :--- | :--- | :---: |
-| `NSToolbar` / `NSBezierPath` programático | `QToolBar` / `QPainterPath` en C ABI | 🟡 |
+| `NSToolbar` / `NSBezierPath` programático | `QToolBar` / `QPainterPath` en C ABI | ✅ |
 
 ---
 
