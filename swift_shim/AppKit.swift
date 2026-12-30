@@ -181,6 +181,8 @@ public final class NSGlassEffectView: NSView {
         self.init(handle: mac_glass_sidebar_create(0))
     }
     public override func addSubview(_ view: NSView) {
+        view.superview = self
+        subviews.append(view)
         let stretch: Int32 = (view is NSOutlineView || view is NSTableView || view is NSSplitView) ? 1 : 0
         mac_glass_sidebar_add_view(handle, view.handle, stretch)
     }
@@ -282,7 +284,11 @@ public final class NSProgressIndicator: NSView {
 open class NSControl: NSView {
     open weak var target: AnyObject?
     open var action: Selector?
-    open var isEnabled: Bool = true
+    open var isEnabled: Bool = true {
+        didSet {
+            mac_view_set_enabled(handle, isEnabled ? 1 : 0)
+        }
+    }
     open var isContinuous: Bool = false
     open var onAction: (() -> Void)?
 
@@ -827,7 +833,7 @@ public final class NSToolbar {
                 }
             }
         }
-        retainedBoxes.removeAll()
+        // Keep previously attached callback boxes alive until NSToolbar deallocates (avoids dangling ptr during QToolBar deleteLater)
         guard let tb = identifier.withCString({ mac_toolbar_create($0) }) else { return }
         mac_toolbar_set_display_mode(tb, Int32(displayMode.rawValue))
         for item in items {

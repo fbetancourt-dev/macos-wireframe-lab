@@ -18,7 +18,7 @@ BRIDGE_DIR="$SCRIPT_DIR/mixed_bridge"
 OUT_DIR="/tmp/macos_e2e_bin"
 mkdir -p "$OUT_DIR"
 
-echo "[1/4] Compiling Swift E2E Suite..."
+echo "[1/5] Compiling Swift E2E Suite..."
 swiftc -g -parse-as-library \
   -I "$MOD_DIR" -I "$SHIM_INC" \
   -Xcc -fmodule-map-file="$SHIM_INC/module.modulemap" \
@@ -29,7 +29,7 @@ swiftc -g -parse-as-library \
   -o "$OUT_DIR/e2e_swift_suite" \
   "$SCRIPT_DIR/e2e_swift_suite.swift"
 
-echo "[2/4] Compiling Objective-C + GNUstep E2E Suite..."
+echo "[2/5] Compiling Objective-C + GNUstep E2E Suite..."
 source "$GNUSTEP_PREFIX/share/GNUstep/Makefiles/GNUstep.sh"
 clang -g -fobjc-arc -fblocks $(gnustep-config --objc-flags) \
   -I"$GNUSTEP_PREFIX/include" -I"$SHIM_INC" \

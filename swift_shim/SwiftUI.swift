@@ -661,12 +661,12 @@ public struct ViewBuilder {
         return AnyView(EmptyView())
     }
 
-    public static func buildEither<Component: View>(first component: Component) -> _ConditionalView<Component> {
-        _ConditionalView(content: component, branch: .first)
+    public static func buildEither<Component: View>(first component: Component) -> _ConditionalView<AnyView> {
+        _ConditionalView(content: AnyView(component), branch: .first)
     }
 
-    public static func buildEither<Component: View>(second component: Component) -> _ConditionalView<Component> {
-        _ConditionalView(content: component, branch: .second)
+    public static func buildEither<Component: View>(second component: Component) -> _ConditionalView<AnyView> {
+        _ConditionalView(content: AnyView(component), branch: .second)
     }
 
     public static func buildArray(_ components: [any View]) -> _GroupView {
@@ -1869,7 +1869,7 @@ public struct _OnAppearView<Content: View>: View, _ShimRenderable, _ViewReconcil
         let cur = reusable ? node! : _ViewNode(typeId: tid, explicitId: explicitId)
         if !reusable {
             if let old = node { _destroyNodeTree(old) }
-            if !ctx.isRerender { action() }
+            action()
         }
         let child = _reconcileView(content, into: reusable ? cur.children.first : nil, explicitId: nil, ctx: ctx)
         cur.children = [child]
